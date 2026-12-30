@@ -9,6 +9,10 @@
 #include <limits>
 #include <utility>
 #define SLIC3R_APP_FULL_NAME "Orca Slicer"
+// Our build goes by its own name and keeps its own settings folder, so it can sit next to an official OrcaSlicer.
+// SLIC3R_APP_NAME stays: G-code, projects and presets are OrcaSlicer's.
+#define HIVE_APP_NAME "OrcaSlicer Hive"
+#define HIVE_DATA_DIR "OrcaSlicer-Hive"
 #define GCODEVIEWER_APP_NAME "OrcaSlicer G-code Viewer"
 #define GCODEVIEWER_APP_KEY  "OrcaSlicerGcodeViewer"
 #define GCODEVIEWER_BUILD_ID std::string("OrcaSlicer G-code Viewer-") + std::string(SLIC3R_VERSION) + std::string("-RC")

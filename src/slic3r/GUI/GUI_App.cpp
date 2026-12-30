@@ -2756,7 +2756,7 @@ void GUI_App::init_webview_runtime()
 void GUI_App::init_app_config()
 {
 	// Profiles for the alpha are stored into the PrusaSlicer-alpha directory to not mix with the current release.
-    SetAppName(SLIC3R_APP_KEY);
+    SetAppName(HIVE_DATA_DIR);
 //	SetAppName(SLIC3R_APP_KEY "-alpha");
 //  SetAppName(SLIC3R_APP_KEY "-beta");
 //	SetAppDisplayName(SLIC3R_APP_NAME);
@@ -6652,6 +6652,11 @@ void maybe_attach_updater_signature(Http& http, const std::string& canonical_que
 
 void GUI_App::check_new_version_sf(bool show_tips, int by_user)
 {
+    // The official OrcaSlicer isn't an update for this build: it has no farm in it.
+    if (by_user != 0)
+        MessageDialog(mainframe, _L("This is the Hive's own OrcaSlicer. It gets its updates from whoever looks after this computer, not from orcaslicer.com."), HIVE_APP_NAME, wxOK).ShowModal();
+    return;
+
     AppConfig* app_config = wxGetApp().app_config;
     bool       check_stable_only = app_config->get_bool("check_stable_update_only");
     auto version_check_url = app_config->version_check_url();

@@ -12,6 +12,8 @@
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
+#include <wx/dataview.h>
+#include <wx/dcmemory.h>
 #include <wx/secretstore.h>
 #include <wx/sizer.h>
 #include <wx/time.h>
@@ -39,9 +41,11 @@
 #include "PresetComboBoxes.hpp"
 #include "Tab.hpp"
 #include "Widgets/Button.hpp"
+#include "Widgets/DialogButtons.hpp"
 #include "Widgets/Label.hpp"
 #include "Widgets/TextInput.hpp"
 #include "Widgets/WebView.hpp"
+#include "slic3r/Utils/NetworkAgent.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r_version.h"
 
@@ -713,44 +717,93 @@ static const Preset* preset_of(const Hive::Printer& printer)
     return best;
 }
 
-// Puts what is on the heads of a printer into the filament slots, once. What the person picks after that stays.
-// Returns what is left to do by hand, or nothing.
-static wxString take_over_heads(std::vector<Hive::Head> heads, const std::string& printer)
+struct LoadedHeads
 {
-    PresetBundle&     bundle  = *wxGetApp().preset_bundle;
+    wxString used;    // the preset of every head
+    wxString by_hand; // what the person has to look at, or nothing
+};
+
+// Puts what is on the heads of a printer into the filament slots, once. What the person picks after that stays.
+// Returns nothing when the person kept their unsaved filament changes. Then no slot changed.
+static std::optional<LoadedHeads> take_over_heads(std::vector<Hive::Head> heads, const std::string& printer)
+{
+    PresetBundle&     bundle    = *wxGetApp().preset_bundle;
+    Plater*           plater    = wxGetApp().plater();
+    Sidebar&          sidebar   = plater->sidebar();
+    Tab*              tab       = wxGetApp().get_tab(Preset::TYPE_FILAMENT);
     static const char UNKNOWN[] = "#CECECE"; // the color of a new slot
-    wxString          left, numbers;
+    if (sidebar.is_new_project_in_gcode3mf())
+        return {};
     heads.resize(std::max(heads.size(), bundle.printers.get_edited_preset().config.option<ConfigOptionFloats>("nozzle_diameter")->values.size()));
-    if (bundle.filament_presets.size() < heads.size())
-        bundle.set_num_filaments(unsigned(heads.size()), UNKNOWN);
+
+    const auto best_for = [&bundle](const std::string& type) {
+        const Preset* best = nullptr;
+        int           rank = 0;
+        for (const Preset& f : bundle.filaments)
+            if (f.is_compatible && !f.is_default)
+                if (const int r = Hive::filament_rank(f.name, f.config.opt_string("filament_type", 0u), type, f.is_visible); r > rank) {
+                    rank = r;
+                    best = &f;
+                }
+        return best;
+    };
+    const auto short_name = [&bundle](const std::string& name) {
+        const Preset* p = bundle.filaments.find_preset(name);
+        return from_u8(p == nullptr || p->alias.empty() ? name : p->alias);
+    };
+
+    // Work it all out first, so nothing has changed yet when the person says no.
+    LoadedHeads              out;
+    wxString                 numbers, notes, no_color;
+    const size_t             physical = std::max<size_t>(bundle.num_physical_filaments(), 1);
+    std::vector<std::string> slots;
+    for (size_t i = 0; i < heads.size(); ++i) {
+        Hive::Head&    head   = heads[i];
+        const wxString number = std::to_string(i + 1);
+        const wxString where  = heads.size() == 1 ? _L("The printer") : format_wxstr(_L("Head %1%"), number);
+        std::string    slot   = bundle.filament_presets[std::min({i, physical - 1, bundle.filament_presets.size() - 1})];
+        const Preset*  now    = bundle.filaments.find_preset(slot);
+        // A slot can't be empty, so it keeps its preset, without the color of the last printer.
+        const auto by_hand = [&](const wxString& why) {
+            numbers += (numbers.empty() ? "" : ", ") + number;
+            notes += "\n" + why + " " + format_wxstr(_L("Its slot still has %1%. Pick what you want to print with."), short_name(slot));
+            if (head.color.empty())
+                head.color = UNKNOWN;
+        };
+        if (head.type.empty())
+            by_hand(format_wxstr(_L("%1% is empty, or the farm doesn't know what's on it."), where));
+        else if (now == nullptr || !now->is_compatible || !boost::iequals(now->config.opt_string("filament_type", 0u), head.type)) {
+            const Preset* best = best_for(head.type);
+            if (best == nullptr && (best = best_for(Hive::plainer_type(head.type))) != nullptr)
+                notes += "\n" + format_wxstr(_L("%1% has %2%. OrcaSlicer has no preset for that, so it uses %3%. Check it before you print."), where, head.type, short_name(best->name));
+            if (best == nullptr)
+                by_hand(format_wxstr(_L("%1% has %2%, and OrcaSlicer has no filament preset for it."), where, head.type));
+            else
+                slot = best->name;
+        }
+        if (head.color.empty())
+            no_color += (no_color.empty() ? "" : ", ") + number;
+        out.used += (i == 0 ? "" : ", ") + (heads.size() == 1 ? wxString() : number + ": ") + short_name(slot);
+        slots.push_back(std::move(slot));
+    }
+    if (!no_color.empty())
+        out.used += ". " + (heads.size() == 1 ? _L("The farm doesn't know its color, so the color stays.") : format_wxstr(_L("The farm doesn't know the color of head %1%, so that color stays."), no_color));
+
+    // The filament tab holds the only copy of unsaved changes, so they have to survive in a slot or the person decides.
+    PresetCollection&        filaments = bundle.filaments;
+    std::vector<std::string> after     = slots;
+    for (size_t i = slots.size(); i < physical && i < bundle.filament_presets.size(); ++i)
+        after.push_back(bundle.filament_presets[i]);
+    if (filaments.current_is_dirty() && std::find(after.begin(), after.end(), filaments.get_edited_preset().name) == after.end() && !tab->select_preset(slots.front()))
+        return {};
+
+    for (size_t i = physical; i < heads.size(); ++i)
+        sidebar.add_custom_filament(wxColour(UNKNOWN)); // it keeps mixed colors behind the real ones
     auto& colors = bundle.project_config.option<ConfigOptionStrings>("filament_colour")->values;
     auto& multi  = bundle.project_config.option<ConfigOptionStrings>("filament_multi_colour")->values;
     auto& kinds  = bundle.project_config.option<ConfigOptionStrings>("filament_colour_type")->values;
     for (size_t i = 0; i < heads.size() && i < bundle.filament_presets.size(); ++i) {
-        // A slot can't be empty, so it keeps its preset, without the color of the last printer.
-        const auto by_hand = [&](const wxString& why) {
-            numbers += (numbers.empty() ? "" : ", ") + std::to_string(i + 1);
-            left += "\n" + why + " " + format_wxstr(_L("Its slot still has %1%. Pick what you want to print with."), bundle.filament_presets[i]);
-            if (heads[i].color.empty())
-                heads[i].color = UNKNOWN;
-        };
-        if (heads[i].type.empty())
-            by_hand(format_wxstr(_L("Head %1% is empty, or the farm doesn't know what's on it."), i + 1));
-        const Preset* now  = bundle.filaments.find_preset(bundle.filament_presets[i]);
-        const Preset* best = nullptr;
-        int           rank = 0;
-        if (!heads[i].type.empty() && (now == nullptr || !now->is_compatible || !boost::iequals(now->config.opt_string("filament_type", 0u), heads[i].type))) {
-            for (const Preset& f : bundle.filaments)
-                if (f.is_compatible && !f.is_default)
-                    if (const int r = Hive::filament_rank(f.name, f.config.opt_string("filament_type", 0u), heads[i].type, f.is_visible); r > rank) {
-                        rank = r;
-                        best = &f;
-                    }
-            if (best == nullptr)
-                by_hand(format_wxstr(_L("Head %1% has %2%, and OrcaSlicer has no filament preset for it."), i + 1, heads[i].type));
-            else
-                bundle.filament_presets[i] = best->name;
-        }
+        bundle.filament_presets[i] = slots[i];
         if (heads[i].color.empty())
             continue;
         if (i < colors.size()) colors[i] = heads[i].color;
@@ -758,20 +811,33 @@ static wxString take_over_heads(std::vector<Hive::Head> heads, const std::string
         if (i < kinds.size()) kinds[i] = "1";
     }
     // The same steps as at the end of Sidebar::sync_ams_list().
-    Plater*  plater  = wxGetApp().plater();
-    Sidebar& sidebar = plater->sidebar();
     plater->on_filament_count_change(bundle.filament_presets.size());
     for (PlaterPresetComboBox* combo : sidebar.combos_filament())
         combo->update();
     sidebar.auto_calc_flushing_volumes();
     bundle.install_slot_filaments(*wxGetApp().app_config);
-    wxGetApp().get_tab(Preset::TYPE_FILAMENT)->select_preset(bundle.filament_presets[0]);
+    if (!filaments.current_is_dirty())
+        tab->select_preset(slots.front());
     bundle.export_selections(*wxGetApp().app_config);
     plater->update_filament_colors_in_full_config();
+    plater->on_config_change(bundle.full_config());
     wxGetApp().obj_list()->update_filament_colors();
     sidebar.update_dynamic_filament_list();
     // The numbers come first, because a long notification shows two lines until somebody opens it.
-    return left.empty() ? left : format_wxstr(_L("%1%: set the filament of these heads yourself: %2%."), printer, numbers) + left;
+    if (!notes.empty())
+        out.by_hand = (numbers.empty()     ? format_wxstr(_L("%1%: check the filaments."), printer) :
+                       heads.size() == 1   ? format_wxstr(_L("%1%: set the filament yourself."), printer) :
+                                             format_wxstr(_L("%1%: set the filament of these heads yourself: %2%."), printer, numbers)) + notes;
+    return out;
+}
+
+static void tell_loaded(const wxString& done, const LoadedHeads& loaded)
+{
+    NotificationManager& notes = *wxGetApp().plater()->get_notification_manager();
+    if (loaded.by_hand.empty())
+        notes.push_notification(into_u8(done));
+    else
+        notes.push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel, into_u8(loaded.by_hand));
 }
 
 void HiveFarmPanel::pick_printer(const std::string& uuid)
@@ -794,17 +860,180 @@ void HiveFarmPanel::pick_printer(const std::string& uuid)
                 if (preset->name != wxGetApp().preset_bundle->printers.get_selected_preset_name() && !wxGetApp().get_tab(Preset::TYPE_PRINTER)->select_preset(preset->name))
                     return; // the person kept their unsaved changes
                 HiveSession::get().printer_uuid = uuid;
-                const wxString left = printer.model == "U1" ? take_over_heads(printer.heads, printer.name) : wxString();
+                const std::optional<LoadedHeads> loaded = printer.model == "U1" ? take_over_heads(printer.heads, printer.name) : LoadedHeads{};
                 wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
-                NotificationManager& notes = *wxGetApp().plater()->get_notification_manager();
-                if (left.empty())
-                    notes.push_notification(into_u8(format_wxstr(_L("OrcaSlicer is set up for %1%."), printer.name)));
-                else
-                    notes.push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel, into_u8(left));
+                if (loaded)
+                    tell_loaded(format_wxstr(_L("OrcaSlicer is set up for %1%."), printer.name), *loaded);
                 return;
             }
             show_error(nullptr, _L("The farm doesn't have this printer anymore. Reload the page."));
         });
+}
+
+// ---- the filaments of a farm printer ----
+
+namespace {
+class LoadFilamentsDialog : public DPIDialog
+{
+public:
+    explicit LoadFilamentsDialog(wxWindow* parent)
+        : DPIDialog(parent, wxID_ANY, _L("Load filaments from a farm printer"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+        , m_model(Hive::farm_model(wxGetApp().preset_bundle->printers.get_edited_preset().config))
+    {
+        m_list    = new wxDataViewListCtrl(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(640, 220)));
+        m_note    = new Label(this, _L("Asking the farm…"));
+        m_buttons = new DialogButtons(this, {L("Load filaments"), "Cancel"});
+        m_load    = m_buttons->GetButtonFromIndex(0);
+        m_load->SetId(wxID_OK);
+        m_load->Disable();
+        auto* sizer = new wxBoxSizer(wxVERTICAL);
+        sizer->Add(m_list, 1, wxEXPAND | wxALL, FromDIP(12));
+        sizer->Add(m_note, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(12));
+        sizer->Add(m_buttons, 0, wxEXPAND);
+        SetSizerAndFit(sizer);
+        CenterOnParent();
+        m_load->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { load(); });
+        m_buttons->GetCANCEL()->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_CANCEL); });
+        m_list->Bind(wxEVT_DATAVIEW_SELECTION_CHANGED, [this](wxDataViewEvent&) { show_picked(); });
+        m_list->Bind(wxEVT_DATAVIEW_ITEM_ACTIVATED, [this](wxDataViewEvent&) { load(); });
+        wxGetApp().UpdateDlgDarkUI(this);
+        wxGetApp().UpdateDVCDarkUI(m_list);
+        in_background(m_alive, [credential = HiveSession::get().credential(), model = m_model]() {
+                          Hive::Reply list = Hive::printers(credential);
+                          return std::make_pair(list, list.ok() ? Hive::loads(credential, model) : Hive::Reply{});
+                      },
+                      [this, token = HiveSession::get().credential().token](const std::pair<Hive::Reply, Hive::Reply>& replies) { fill(replies.first, replies.second, token); });
+    }
+    ~LoadFilamentsDialog() override { *m_alive = false; }
+
+    const Hive::Printer& picked() const { return m_printers[size_t(m_list->GetSelectedRow())]; }
+
+protected:
+    void on_dpi_changed(const wxRect&) override { Fit(); }
+
+private:
+    void say(const wxString& text)
+    {
+        m_note->SetLabel(text);
+        m_note->Wrap(m_list->GetSize().x);
+        Fit();
+    }
+
+    static bool knows_something(const Hive::Printer& p)
+    {
+        return std::any_of(p.heads.begin(), p.heads.end(), [](const Hive::Head& h) { return !h.type.empty(); });
+    }
+
+    void load()
+    {
+        if (m_load->IsEnabled())
+            EndModal(wxID_OK);
+    }
+
+    void fill(const Hive::Reply& reply, const Hive::Reply& loads, const std::string& token)
+    {
+        if (reply.status == 401)
+            HiveSession::get().expired(token);
+        if (!reply.ok())
+            return say(from_u8(reply.error()));
+        size_t heads = 1;
+        for (Hive::Printer& p : Hive::parse_printers(reply.body))
+            if (p.model == m_model) {
+                heads = std::max(heads, p.heads.size());
+                m_printers.push_back(std::move(p));
+            } else
+                ++m_others;
+        if (loads.ok()) // without it only the colors of some printers are missing
+            Hive::add_loads(m_printers, loads.body);
+        if (m_printers.empty())
+            return say(format_wxstr(_L("The farm has no %1%, the model you picked in OrcaSlicer."), m_model));
+        m_list->AppendTextColumn(_L("Printer"), wxDATAVIEW_CELL_INERT, FromDIP(150));
+        m_list->AppendTextColumn(_L("State"), wxDATAVIEW_CELL_INERT, FromDIP(70));
+        for (size_t i = 0; i < heads; ++i)
+            m_list->AppendIconTextColumn(heads == 1 ? _L("Filament") : format_wxstr(_L("Head %1%"), i + 1), wxDATAVIEW_CELL_INERT, FromDIP(100));
+        int first = wxNOT_FOUND;
+        for (const Hive::Printer& p : m_printers) {
+            wxVector<wxVariant> row;
+            row.push_back(from_u8(p.name));
+            row.push_back(p.offline ? _L("Offline") : _L("Online"));
+            for (size_t i = 0; i < heads; ++i) {
+                const Hive::Head head = i < p.heads.size() ? p.heads[i] : Hive::Head{};
+                wxVariant        cell;
+                cell << wxDataViewIconText(head.type.empty() ? _L("Empty or unknown") : from_u8(head.type), swatch(head.type.empty() ? std::string() : head.color));
+                row.push_back(cell);
+            }
+            m_list->AppendItem(row);
+            if (first == wxNOT_FOUND && !p.offline && knows_something(p))
+                first = m_list->GetItemCount() - 1;
+        }
+        m_list->SelectRow(unsigned(std::max(first, 0)));
+        show_picked();
+    }
+
+    wxIcon swatch(const std::string& color) const
+    {
+        wxBitmap bitmap(FromDIP(wxSize(14, 14)));
+        {
+            wxMemoryDC dc(bitmap);
+            dc.SetPen(*wxGREY_PEN);
+            dc.SetBrush(color.empty() ? wxBrush(*wxWHITE) : wxBrush(wxColour(color)));
+            dc.DrawRectangle(wxPoint(), bitmap.GetSize());
+            if (color.empty())
+                dc.DrawLine(0, bitmap.GetHeight(), bitmap.GetWidth(), 0);
+        }
+        wxIcon icon;
+        icon.CopyFromBitmap(bitmap);
+        return icon;
+    }
+
+    void show_picked()
+    {
+        const bool some = m_list->GetSelectedRow() != wxNOT_FOUND;
+        m_load->Enable(some && knows_something(picked()));
+        wxString text;
+        if (some && !knows_something(picked()))
+            text = format_wxstr(_L("%1% is empty, or the farm doesn't know what's on it."), picked().name) + "\n";
+        else if (some && picked().offline)
+            text = format_wxstr(_L("%1% is offline. This is what it had when the farm last heard from it."), picked().name) + "\n";
+        text += _L("This only sets the filaments here. You still pick where the print goes when you send it.");
+        if (m_others > 0)
+            text += "\n" + format_wxstr(_L("Printers of other models aren't in this list: %1%."), m_others);
+        say(text);
+    }
+
+    std::string                m_model;
+    std::vector<Hive::Printer> m_printers;
+    size_t                     m_others{0};
+    wxDataViewListCtrl*        m_list;
+    Label*                     m_note;
+    DialogButtons*             m_buttons;
+    Button*                    m_load;
+    std::shared_ptr<bool>      m_alive{std::make_shared<bool>(true)};
+};
+} // namespace
+
+bool hive_loads_filaments()
+{
+    PresetBundle& bundle = *wxGetApp().preset_bundle;
+    if (Hive::queue_only(bundle.printers.get_edited_preset().config))
+        return true;
+    // Any other printer keeps the sync it has.
+    auto* agent = wxGetApp().getAgent();
+    return !bundle.use_bbl_network() && (agent == nullptr || agent->get_filament_sync_mode() == FilamentSyncMode::none) && HiveSession::get().used();
+}
+
+void hive_load_filaments()
+{
+    if (!HiveSession::get().signed_in()) {
+        wxGetApp().mainframe->select_tab(TAB_ID_FARM);
+        return;
+    }
+    LoadFilamentsDialog dialog(wxGetApp().plater());
+    if (dialog.ShowModal() != wxID_OK)
+        return;
+    const Hive::Printer& printer = dialog.picked();
+    if (const auto loaded = take_over_heads(printer.heads, printer.name))
+        tell_loaded(format_wxstr(_L("Filaments loaded from %1%. %2%"), printer.name, loaded->used), *loaded);
 }
 
 // ---- what became of a send ----

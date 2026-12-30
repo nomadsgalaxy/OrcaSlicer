@@ -101,6 +101,11 @@ void hive_tell_sent(const Hive::Send& send, bool queued, bool cancelled = false)
 // Does that for what an earlier run left without an answer, if the same person is signed in.
 void hive_check_unanswered_sends();
 
+// The filament sync button and its command load from a farm printer for this printer preset.
+bool hive_loads_filaments();
+// Asks for a farm printer of the selected model and puts what it has loaded into the filament slots.
+void hive_load_filaments();
+
 // The farm's send window. Returns what the farm's page answered, or nothing when it was closed.
 std::optional<nlohmann::json> hive_send_window(wxWindow* parent, const nlohmann::json& request);
 

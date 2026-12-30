@@ -78,8 +78,11 @@ struct Printer
     std::string         model;   // MK4S, COREONE, MINI, U1
     double              nozzle = 0;
     std::vector<Head>   heads;
+    bool                offline = false; // the heads are then what the farm heard last
 };
 std::vector<Printer> parse_printers(const std::string& body);
+// Fills in what only the farm knows, from its answer to loads(): a Prusa reports no color, and somebody may have told the farm.
+void add_loads(std::vector<Printer>& printers, const std::string& body);
 
 // The farm's own presets carry a marker in their printer notes, so a copy under another name keeps it.
 // Such a preset only ever sends to the farm's queue: PrintHost::get_print_host() has no host for it.
@@ -90,6 +93,8 @@ std::string farm_model(const DynamicPrintConfig& printer);
 
 // How well a filament preset stands for the filament on a head: 0 = not at all.
 int filament_rank(const std::string& name, const std::string& type, const std::string& wanted, bool visible);
+// The type to try when no preset has `type`: "PLA-CF" -> "PLA", Prusa's "FLEX" -> "TPU". Empty when there is none.
+std::string plainer_type(const std::string& type);
 
 struct Cookie
 {
@@ -123,6 +128,7 @@ Reply start_pairing(const std::string& address);
 Reply poll_pairing(const std::string& address, const std::string& device_code);
 Reply account(const Credential& credential);
 Reply printers(const Credential& credential);
+Reply loads(const Credential& credential, const std::string& model);
 Reply page_session(const Credential& credential);
 // A page that gets a session the farm ended waits for a better one without a word.
 bool  page_session_works(const std::string& address, const Cookie& session);

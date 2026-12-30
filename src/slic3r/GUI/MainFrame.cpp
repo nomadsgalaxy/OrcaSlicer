@@ -4479,6 +4479,7 @@ void MainFrame::on_config_changed(DynamicPrintConfig* config) const
 
 void MainFrame::farm_sign_in_changed()
 {
+    m_plater->sidebar().update_filament_sync_button();
     if (m_print_select == eExportGcode || m_print_select == eSendToFarm)
         set_print_button_to_default(eExportGcode);
 }

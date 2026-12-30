@@ -3812,6 +3812,16 @@ void Sidebar::remove_unused_filament_combos(const size_t current_extruder_count)
     }
 }
 
+void Sidebar::update_filament_sync_button()
+{
+    // ORCA: show/hide sync-ams button based on filament sync mode
+    auto       agent = wxGetApp().getAgent();
+    const bool farm  = hive_loads_filaments();
+    p->m_bpButton_ams_filament->Show(farm || wxGetApp().preset_bundle->use_bbl_network() || (agent && agent->get_filament_sync_mode() != FilamentSyncMode::none));
+    p->m_bpButton_ams_filament->SetToolTip(farm ? _L("Load filaments from a farm printer") : _L("Synchronize filament list from AMS"));
+    p->m_panel_filament_title->Layout();
+}
+
 void Sidebar::update_all_preset_comboboxes()
 {
     PresetBundle &preset_bundle = *wxGetApp().preset_bundle;
@@ -3824,25 +3834,17 @@ void Sidebar::update_all_preset_comboboxes()
     const bool use_printer_agents = wxGetApp().app_config->get_bool("use_printer_agents");
     const bool use_native_device_tab = preset_bundle.use_bbl_device_tab() || use_printer_agents;
 
+    update_filament_sync_button();
     if (preset_bundle.use_bbl_network()) {
         //only show connection button for not-BBL printer
         //p->btn_connect_printer->Hide();
         p->m_printer_connect->Hide();
-        //only show sync-ams button for BBL printer
-        p->m_bpButton_ams_filament->Show();
         //update print button default value for bbl or third-party printer
         p_mainframe->set_print_button_to_default(MainFrame::PrintSelectType::ePrintPlate);
     } else {
         //p->btn_connect_printer->Show();
         // ORCA: hide the physical-printer connection button when printer agents are enabled
         p->m_printer_connect->Show(!use_printer_agents);
-
-        // ORCA: show/hide sync-ams button based on filament sync mode
-        auto agent = wxGetApp().getAgent();
-        if (agent && agent->get_filament_sync_mode() != FilamentSyncMode::none)
-            p->m_bpButton_ams_filament->Show();
-        else
-            p->m_bpButton_ams_filament->Hide();
 
         // Orca: with "Support 3MF as gcode" (use_3mf) the local export is a .gcode.3mf bundle, so when no
         // printer host/IP is configured the default action is "Export plate sliced file" (mirrors the
@@ -6325,6 +6327,8 @@ void Sidebar::load_ams_list(MachineObject* obj)
 
 void Sidebar::sync_ams_list(bool is_from_big_sync_btn)
 {
+    if (hive_loads_filaments())
+        return hive_load_filaments();
     wxBusyCursor cursor;
     // Force load ams list
     auto obj = wxGetApp().getDeviceManager()->get_selected_machine();

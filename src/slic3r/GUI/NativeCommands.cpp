@@ -1,4 +1,5 @@
 #include "NativeCommands.hpp"
+#include "HiveFarmPanel.hpp"
 
 #include "calib_dlg.hpp"
 #include "Camera.hpp"
@@ -509,7 +510,7 @@ std::vector<NativeCommand> build_command_catalog()
     add_with_icon("sync_ams", L("Synchronize Filament List from AMS"), L("Printer"), "ams_fila_sync", [](const std::string&) {
         Plater* plater     = wxGetApp().plater();
         DeviceManager* dev = wxGetApp().getDeviceManager();
-        if (dev && dev->get_selected_machine() && plater) {
+        if (plater && (hive_loads_filaments() || (dev && dev->get_selected_machine()))) {
             plater->sidebar().sync_ams_list();
             return AppActionRunResult{AppActionRunResult::Level::Success};
         }

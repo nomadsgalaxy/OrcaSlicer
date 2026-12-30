@@ -98,16 +98,28 @@ TEST_CASE("Hive farm: signing in with a code", "[HiveFarm]")
 
 TEST_CASE("Hive farm: printers and what is on their heads", "[HiveFarm]")
 {
-    const auto printers = parse_printers(R"({"printers":[{"uuid":"u","name":"U1 left","model":"U1","tools":{
+    auto printers = parse_printers(R"({"printers":[{"uuid":"u","name":"U1 left","model":"U1","tools":{
         "1":{"features":{"nozzle_diameter":0.4},"material_package_instance":{"package":{"material":{"type":"PETG","primary_color":{"color_rgba":"#ff8800FF"}}}}},
         "0":{"features":null,"material_package_instance":null},
-        "0.4":{}, "99":{}}}, {"name":"no id"}, 7]})");
-    REQUIRE(printers.size() == 1);
+        "0.4":{}, "99":{}}}, {"name":"no id"}, 7,
+        {"uuid":"m","model":"MK4S","connect_state":"OFFLINE","tools":{"0":{"material_package_instance":{"package":{"material":{"abbreviation":"PLA"}}}}}}]})");
+    REQUIRE(printers.size() == 2);
+    CHECK(!printers[0].offline);
+    // A Prusa reports its material and no color.
+    CHECK((printers[1].offline && printers[1].heads.size() == 1 && printers[1].heads[0].type == "PLA" && printers[1].heads[0].color.empty()));
     CHECK((printers[0].model == "U1" && printers[0].nozzle == 0.4));
     REQUIRE(printers[0].heads.size() == 2);
     CHECK(printers[0].heads[0].type.empty());
     CHECK((printers[0].heads[1].type == "PETG" && printers[0].heads[1].color == "#FF8800"));
     CHECK(parse_printers("<html>").empty());
+    // What somebody told the farm fills the gaps. A list that is short doesn't say which head is empty, so it says nothing.
+    add_loads(printers, R"({"printers":[{"id":"m","loaded":[{"type":"PLA","colour":"Galaxy Black"}]},{"id":"u","loaded":[{"type":"PETG","colour":"red"}]},{"id":"x"},7]})");
+    CHECK(printers[1].heads[0].color == "#2B2B2B");
+    CHECK((printers[0].heads[0].type.empty() && printers[0].heads[1].color == "#FF8800"));
+    add_loads(printers, R"({"printers":[{"id":"u","loaded":[{"type":"PLA","colour":"#00FF00FF"},{"type":"PETG","colour":"white"}]}]})");
+    CHECK((printers[0].heads[0].type == "PLA" && printers[0].heads[0].color == "#00FF00"));
+    CHECK(printers[0].heads[1].color == "#FF8800"); // the printer's own word wins
+    add_loads(printers, "<html>");
 
     DynamicPrintConfig config;
     config.set_key_value("printer_model", new ConfigOptionString("Prusa MK4S HF"));
@@ -120,6 +132,11 @@ TEST_CASE("Hive farm: printers and what is on their heads", "[HiveFarm]")
     CHECK(filament_rank("Generic PLA @U1 0.4 nozzle", "PLA", "PLA", true) > filament_rank("Generic PLA Silk @U1 0.4 nozzle", "PLA", "PLA", true));
     CHECK(filament_rank("Snapmaker PLA @U1", "PLA", "pla", true) > filament_rank("Generic PLA @U1 0.4 nozzle", "PLA", "PLA", false));
     CHECK(filament_rank("Generic PETG @U1", "PETG", "PLA", true) == 0);
+    CHECK(filament_rank("No type", "", "", true) == 0);
+    CHECK(plainer_type("PLA-CF") == "PLA");
+    CHECK(plainer_type("PETG HF") == "PETG");
+    CHECK(plainer_type("FLEX") == "TPU");
+    CHECK(plainer_type("PLA").empty());
 }
 
 TEST_CASE("Hive farm: a farm preset has no way past the queue", "[HiveFarm]")

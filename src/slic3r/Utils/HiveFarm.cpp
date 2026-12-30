@@ -1,5 +1,6 @@
 #include "HiveFarm.hpp"
 
+#include <map>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -194,6 +195,22 @@ PollResult parse_poll(unsigned status, const std::string& body, Credential& cred
     return PollResult::Refused;
 }
 
+// "#RRGGBB" for a color the way the farm writes it: a code, or one of its color names. Empty for anything else.
+static std::string farm_color(std::string color)
+{
+    static const boost::regex code("#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?");
+    if (boost::regex_match(color, code))
+        return boost::to_upper_copy(color.substr(0, 7));
+    // The farm's own names and shades (printfarm, ui/src/words.ts). "Galaxy Black" is black.
+    static const std::map<std::string, std::string> names{{"black", "#2B2B2B"}, {"white", "#F4F4F0"}, {"grey", "#9A9A9A"}, {"gray", "#9A9A9A"},
+        {"red", "#D33B30"}, {"orange", "#FA6831"}, {"yellow", "#F2C230"}, {"green", "#3E9B4F"}, {"blue", "#3B6FD4"}, {"purple", "#8C56C9"},
+        {"pink", "#E86FA8"}, {"brown", "#7A4A1C"}, {"natural", "#ECE4D0"}};
+    boost::to_lower(color);
+    boost::trim(color);
+    const auto it = names.find(color.substr(color.find_last_of(' ') + 1));
+    return it == names.end() ? std::string() : it->second;
+}
+
 std::vector<Printer> parse_printers(const std::string& body)
 {
     std::vector<Printer> out;
@@ -204,6 +221,7 @@ std::vector<Printer> parse_printers(const std::string& body)
         Printer printer{text(p, "uuid"), text(p, "name"), text(p, "model")};
         if (printer.uuid.empty())
             continue;
+        printer.offline = text(p, "connect_state") == "OFFLINE";
         if (p.contains("tools") && p["tools"].is_object())
             for (const auto& [key, tool] : p["tools"].items()) {
                 static const boost::regex index("[0-9]{1,2}");
@@ -228,9 +246,7 @@ std::vector<Printer> parse_printers(const std::string& body)
                     type = text(material, "type");
                 printer.heads[head].type = boost::trim_copy(type);
                 const std::string color  = text(at(material, "primary_color"), "color_rgba");
-                static const boost::regex rgba("#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?");
-                if (boost::regex_match(color, rgba))
-                    printer.heads[head].color = boost::to_upper_copy(color.substr(0, 7));
+                printer.heads[head].color = farm_color(color);
             }
         out.push_back(std::move(printer));
     }
@@ -241,6 +257,28 @@ bool queue_only(const DynamicPrintConfig& printer)
 {
     const auto* notes = printer.option<ConfigOptionString>("printer_notes");
     return notes != nullptr && boost::contains(notes->value, "HIVE_FARM_QUEUE_ONLY");
+}
+
+void add_loads(std::vector<Printer>& printers, const std::string& body)
+{
+    const json j = parse_json(body);
+    if (!j.is_object() || !j.contains("printers") || !j["printers"].is_array())
+        return;
+    for (const json& p : j["printers"]) {
+        const std::string id = text(p, "id");
+        const auto        at = std::find_if(printers.begin(), printers.end(), [&id](const Printer& printer) { return printer.uuid == id; });
+        // The farm leaves out empty heads without saying which, so only a full list tells what is where.
+        if (at == printers.end() || !p.contains("loaded") || !p["loaded"].is_array() || p["loaded"].size() != at->heads.size())
+            continue;
+        for (size_t i = 0; i < at->heads.size(); ++i) {
+            Head&             head = at->heads[i];
+            const std::string type = boost::trim_copy(text(p["loaded"][i], "type"));
+            if (head.type.empty())
+                head.type = type;
+            if (head.color.empty() && boost::iequals(head.type, type))
+                head.color = farm_color(text(p["loaded"][i], "colour"));
+        }
+    }
 }
 
 std::string farm_model(const DynamicPrintConfig& printer)
@@ -259,12 +297,20 @@ std::string farm_model(const DynamicPrintConfig& printer)
 
 int filament_rank(const std::string& name, const std::string& type, const std::string& wanted, bool visible)
 {
-    if (!boost::iequals(type, wanted))
+    if (wanted.empty() || !boost::iequals(type, wanted))
         return 0;
     const std::string generic = "Generic " + type;
     if (boost::istarts_with(name, generic + " @") || boost::iequals(name, generic))
         return visible ? 4 : 2;
     return visible ? 3 : 1;
+}
+
+std::string plainer_type(const std::string& type)
+{
+    if (boost::iequals(type, "FLEX"))
+        return "TPU";
+    const size_t end = type.find_first_of(" +-");
+    return end == std::string::npos ? std::string() : type.substr(0, end);
 }
 
 std::optional<Cookie> Cookie::parse_session(const std::string& body)
@@ -372,6 +418,7 @@ Reply poll_pairing(const std::string& address, const std::string& device_code)
 
 Reply account(const Credential& c) { return get(c, std::string(API) + "/account/api/v1/me/"); }
 Reply printers(const Credential& c) { return get(c, std::string(API) + "/connect/slicer/v2/printers"); }
+Reply loads(const Credential& c, const std::string& model) { return get(c, std::string(API) + "/farm?model=" + Http::url_encode(model)); }
 Reply page_session(const Credential& c) { return post(c.address, std::string(PAIRINGS) + "/session", json::object(), c.token); }
 
 bool page_session_works(const std::string& address, const Cookie& session)

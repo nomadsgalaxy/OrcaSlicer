@@ -715,7 +715,7 @@ static const Preset* preset_of(const Hive::Printer& printer)
 
 // Puts what is on the heads of a printer into the filament slots, once. What the person picks after that stays.
 // Returns what is left to do by hand, or nothing.
-static wxString take_over_heads(std::vector<Hive::Head> heads)
+static wxString take_over_heads(std::vector<Hive::Head> heads, const std::string& printer)
 {
     PresetBundle&     bundle  = *wxGetApp().preset_bundle;
     static const char UNKNOWN[] = "#CECECE"; // the color of a new slot
@@ -771,7 +771,7 @@ static wxString take_over_heads(std::vector<Hive::Head> heads)
     wxGetApp().obj_list()->update_filament_colors();
     sidebar.update_dynamic_filament_list();
     // The numbers come first, because a long notification shows two lines until somebody opens it.
-    return left.empty() ? left : format_wxstr(_L("Set the filament of these heads yourself: %1%."), numbers) + left;
+    return left.empty() ? left : format_wxstr(_L("%1%: set the filament of these heads yourself: %2%."), printer, numbers) + left;
 }
 
 void HiveFarmPanel::pick_printer(const std::string& uuid)
@@ -794,14 +794,13 @@ void HiveFarmPanel::pick_printer(const std::string& uuid)
                 if (preset->name != wxGetApp().preset_bundle->printers.get_selected_preset_name() && !wxGetApp().get_tab(Preset::TYPE_PRINTER)->select_preset(preset->name))
                     return; // the person kept their unsaved changes
                 HiveSession::get().printer_uuid = uuid;
-                const wxString left = printer.model == "U1" ? take_over_heads(printer.heads) : wxString();
+                const wxString left = printer.model == "U1" ? take_over_heads(printer.heads, printer.name) : wxString();
                 wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
                 NotificationManager& notes = *wxGetApp().plater()->get_notification_manager();
                 if (left.empty())
                     notes.push_notification(into_u8(format_wxstr(_L("OrcaSlicer is set up for %1%."), printer.name)));
                 else
-                    notes.push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel,
-                                            into_u8(left + "\n" + format_wxstr(_L("The rest is set up for %1%."), printer.name)));
+                    notes.push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel, into_u8(left));
                 return;
             }
             show_error(nullptr, _L("The farm doesn't have this printer anymore. Reload the page."));

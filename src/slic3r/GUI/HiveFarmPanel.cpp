@@ -809,6 +809,8 @@ void HiveFarmPanel::pick_printer(const std::string& uuid)
 
 // ---- what became of a send ----
 
+static std::set<std::string> s_told; // unanswered sends this run already warned about
+
 void hive_tell_sent(const Hive::Send& send, bool queued, bool cancelled)
 {
     using Level = NotificationManager::NotificationLevel;
@@ -819,13 +821,22 @@ void hive_tell_sent(const Hive::Send& send, bool queued, bool cancelled)
                                            (boost::format(_u8L("%1% is in the farm's queue.")) % send.name).str();
     const std::string page   = queued ? Hive::sent_page(send.address, send.token) : send.address + Hive::PAGE_ORDERS;
     wxGetApp().plater()->get_notification_manager()->push_notification(NotificationType::CustomNotification,
-        normal ? Level::RegularNotificationLevel : Level::WarningNotificationLevel, text, queued ? _u8L("Open it") : _u8L("Open Orders"), [page](wxEvtHandler*) {
+        normal ? Level::RegularNotificationLevel : Level::WarningNotificationLevel, text, queued ? _u8L("Open it") : _u8L("Open Orders"), [page, send, queued](wxEvtHandler*) {
+            if (!queued)
+                hive_on_main_thread([send]() { // not while the notifications are being drawn
+                    wxGetApp().plater()->get_notification_manager()->push_notification(NotificationType::CustomNotification, Level::WarningNotificationLevel,
+                        (boost::format(_u8L("Did you find %1% in Orders? OrcaSlicer reminds you at every start until you say you looked.")) % send.name).str(),
+                        _u8L("I checked Orders"), [token = send.token](wxEvtHandler*) { Hive::forget_send(token); return true; });
+                });
             wxGetApp().mainframe->select_tab(TAB_ID_FARM);
             if (HiveFarmPanel* panel = HiveFarmPanel::ensure())
                 panel->open(page);
             return true;
         });
-    Hive::forget_send(send.token);
+    if (queued)
+        Hive::forget_send(send.token);
+    else
+        s_told.insert(send.token);
 }
 
 void hive_check_unanswered_sends()
@@ -835,7 +846,7 @@ void hive_check_unanswered_sends()
         return; // and the secret store isn't asked for the sign-in
     const Hive::Credential& farm = HiveSession::get().credential();
     for (const Hive::Send& send : sends)
-        if (farm.valid() && send.address == farm.address && send.user == farm.user)
+        if (s_told.count(send.token) == 0 && farm.valid() && send.address == farm.address && send.user == farm.user)
             in_background(std::make_shared<bool>(true), [farm, token = send.token]() { return Hive::in_queue(farm, token); },
                           [send](bool queued) { hive_tell_sent(send, queued); });
 }

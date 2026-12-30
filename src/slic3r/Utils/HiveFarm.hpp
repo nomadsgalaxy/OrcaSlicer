@@ -135,7 +135,8 @@ struct Send
     std::string token, address, user, name;
     bool        old = false; // from an earlier run
 };
-void              remember_send(const Send& send);
+// False when it can't be written down. Then the file must not go out.
+bool              remember_send(const Send& send);
 void              forget_send(const std::string& token);
 // The ones an earlier run left. The sends running now aren't in it.
 std::vector<Send> unanswered_sends();
@@ -149,7 +150,7 @@ public:
     // Unknown: the whole file went out, and no answer says what became of it.
     enum class Result { Queued, NotSent, Unknown };
     // `print` is what the farm's send window answered. on_done gets the status of the last request.
-    // After Queued and Unknown it has to call forget_send() once the person knows.
+    // After Queued it has to call forget_send(). After Unknown the record stays until the farm or the person settles it.
     using DoneFn = std::function<void(Result result, bool cancelled, unsigned status)>;
     FarmHost(Credential credential, const nlohmann::json& print, DoneFn on_done);
 

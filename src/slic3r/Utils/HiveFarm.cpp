@@ -395,56 +395,78 @@ static std::set<std::string> s_sending; // shortcut: this run only, so a second 
 
 static boost::filesystem::path sends_file() { return boost::filesystem::path(data_dir()) / "hive_sends.json"; }
 
-static std::vector<Send> load_sends()
+// `damaged` = something in the file isn't a record.
+static std::vector<Send> load_sends(bool& damaged)
 {
-    std::vector<Send>            out;
-    boost::nowide::ifstream      in(sends_file().string());
-    const json                   j = in ? json::parse(in, nullptr, false) : json();
+    std::vector<Send>       out;
+    boost::nowide::ifstream in(sends_file().string());
+    const json              j = in ? json::parse(in, nullptr, false) : json::array();
+    damaged = !j.is_array() || (!in.is_open() && boost::filesystem::exists(sends_file()));
     if (j.is_array())
-        for (const json& s : j)
-            if (Send send{text(s, "token"), text(s, "address"), text(s, "user"), text(s, "name")}; FarmHost::is_queue_token(send.token))
+        for (const json& s : j) {
+            Send send{text(s, "token"), text(s, "address"), text(s, "user"), text(s, "name")};
+            if (FarmHost::is_queue_token(send.token))
                 out.push_back(std::move(send));
+            else
+                damaged = true;
+        }
     return out;
 }
 
-static void save_sends(const std::vector<Send>& sends)
+static bool save_sends(const std::vector<Send>& sends)
 {
-    boost::system::error_code ec;
-    const auto file = sends_file(), next = boost::filesystem::path(file.string() + ".new");
-    if (sends.empty()) {
-        boost::filesystem::remove(file, ec);
-        return;
-    }
+    const std::string next = sends_file().string() + ".new";
     json j = json::array();
-    // Those of people who never came back don't pile up.
-    for (size_t i = sends.size() > 20 ? sends.size() - 20 : 0; i < sends.size(); ++i)
-        j.push_back({{"token", sends[i].token}, {"address", sends[i].address}, {"user", sends[i].user}, {"name", sends[i].name}});
-    boost::nowide::ofstream out(next.string());
+    for (const Send& s : sends)
+        j.push_back({{"token", s.token}, {"address", s.address}, {"user", s.user}, {"name", s.name}});
+    boost::nowide::ofstream out(next);
     out << j.dump(1, ' ', false, json::error_handler_t::replace);
     out.close();
-    if (out)
-        boost::filesystem::rename(next, file, ec);
-    if (!out || ec)
-        BOOST_LOG_TRIVIAL(warning) << "Hive farm: the record of a running send can't be written";
+    if (!out)
+        return false;
+    // Replaces an existing file, on Windows too. rename_file() may delete the old one first, and then a failure loses it.
+    boost::system::error_code ec;
+    for (int i = 0; i < 10; ++i) {
+        boost::filesystem::rename(next, sends_file(), ec);
+        if (!ec)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // a virus scanner may hold it for a moment
+    }
+    return false;
 }
 
-static void change_sends(const std::string& token, const Send* added)
+// False when the record on disk isn't what it should be now.
+static bool change_sends(const std::string& token, const Send* added)
 {
     std::lock_guard<std::mutex> lock(s_sends_mutex);
-    std::vector<Send> sends = load_sends();
-    sends.erase(std::remove_if(sends.begin(), sends.end(), [&](const Send& s) { return s.token == token; }), sends.end());
-    if (added != nullptr)
-        sends.push_back(*added);
-    save_sends(sends);
+    try {
+        bool              damaged = false;
+        std::vector<Send> sends   = load_sends(damaged);
+        const auto        same    = std::remove_if(sends.begin(), sends.end(), [&](const Send& s) { return s.token == token; });
+        if (added == nullptr && same == sends.end())
+            return true;
+        sends.erase(same, sends.end());
+        if (added != nullptr)
+            sends.push_back(*added);
+        if (damaged && boost::filesystem::is_regular_file(sends_file())) // it may name a print somebody still has to look for
+            boost::filesystem::copy_file(sends_file(), boost::filesystem::unique_path(sends_file().string() + ".damaged-%%%%%%%%"));
+        if (save_sends(sends))
+            return true;
+        BOOST_LOG_TRIVIAL(error) << "Hive farm: the record of sends can't be written";
+    } catch (const std::exception& e) {
+        BOOST_LOG_TRIVIAL(error) << "Hive farm: the record of sends can't be written: " << e.what();
+    }
+    return false;
 }
 
-void remember_send(const Send& send) { change_sends(send.token, &send); }
+bool remember_send(const Send& send) { return change_sends(send.token, &send); }
 void forget_send(const std::string& token) { change_sends(token, nullptr); }
 
 std::vector<Send> unanswered_sends()
 {
     std::lock_guard<std::mutex> lock(s_sends_mutex);
-    std::vector<Send> sends = load_sends();
+    bool              damaged = false;
+    std::vector<Send> sends   = load_sends(damaged);
     sends.erase(std::remove_if(sends.begin(), sends.end(), [](const Send& s) { return s_sending.count(s.token) > 0; }), sends.end());
     for (Send& s : sends)
         s.old = true;
@@ -495,6 +517,12 @@ bool FarmHost::upload(PrintHostUpload data, ProgressFn progress_fn, ErrorFn erro
         std::lock_guard<std::mutex> lock(s_sends_mutex);
         s_sending.erase(token);
     });
+    // First the record, then the file. Without it a crash would hide that the print may be in the queue.
+    if (!remember_send({token, m_credential.address, m_credential.user, name})) {
+        error_fn(wxString::FromUTF8((boost::format(_u8L("OrcaSlicer couldn't write to its settings folder, so it didn't send %1%. It has to note the print there first, so nobody sends it twice by accident. "
+                                                        "Check that the disk isn't full, then try again.")) % name).str()));
+        return false;
+    }
     print["filename"] = name;
     print["size"]     = size;
     const int team    = print.contains("team_id") && print["team_id"].is_number_integer() ? print["team_id"].get<int>() : 1;
@@ -537,7 +565,6 @@ bool FarmHost::upload(PrintHostUpload data, ProgressFn progress_fn, ErrorFn erro
                 odd = _u8L("The farm gave an answer OrcaSlicer doesn't know. Nothing was sent.");
                 break;
             }
-            remember_send({token, m_credential.address, m_credential.user, name});
             last_move = Clock::now();
             moved     = 0;
             whole     = false;

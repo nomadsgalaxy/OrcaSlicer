@@ -96,7 +96,7 @@ bool hive_on_main_thread(std::function<void()> what);
 // Ends the farm's background work and waits for it: about a second, or five when a sign-in is being revoked.
 void hive_shutdown();
 
-// Says how a send ended, with a link, and takes it off the record of unanswered ones.
+// Says how a send ended, with a link. Only a send that is in the queue goes off the record of unanswered ones.
 void hive_tell_sent(const Hive::Send& send, bool queued, bool cancelled = false);
 // Does that for what an earlier run left without an answer, if the same person is signed in.
 void hive_check_unanswered_sends();

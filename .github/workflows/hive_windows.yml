@@ -21,6 +21,27 @@ jobs:
       arch: x64
       compiler: clang
 
+  farm_tests:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            tests/data
+            resources
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ github.sha }}-tests-windows-x64
+      - name: Run the farm's unit tests
+        run: |
+          tar -xf build_tests.tar
+          $exe = (Get-ChildItem build/tests -Recurse -Filter slic3rutils_tests.exe)[0].FullName
+          & $exe "[HiveFarm]" --reporter "console::colour-mode=none" --durations yes
+          exit $LASTEXITCODE
+
   package:
     needs: build
     if: ${{ !cancelled() && needs.build.result == 'success' }}

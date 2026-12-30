@@ -1,0 +1,81 @@
+# Builds OrcaSlicer for Windows x64 on this fork, with the upstream build steps.
+# The repository variable SELF_HOSTED=1 makes those steps skip the installer, the Store package and the PDB files.
+name: Hive Windows build
+
+on:
+  push:
+    branches:
+      - hive-windows
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+      arch: x64
+      compiler: clang
+
+  package:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      NAME: OrcaSlicer-2.5.5-hive
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: tests/data/test_stl
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: OrcaSlicer_Windows_*_x64_portable
+          merge-multiple: true
+          path: ${{ env.NAME }}
+      - name: Zip
+        run: |
+          Set-Content "$env:NAME/BUILD.txt" "OrcaSlicer 2.5.5, $env:GITHUB_REPOSITORY@$env:GITHUB_SHA"
+          Get-ChildItem $env:NAME
+          7z a -tzip "$env:NAME.zip" $env:NAME
+          if ($LASTEXITCODE) { exit 1 }
+          (Get-FileHash "$env:NAME.zip" -Algorithm SHA256).Hash.ToLower() + "  $env:NAME.zip" | Tee-Object "$env:NAME.zip.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.zip*
+      - name: Read and slice an STL file
+        run: |
+          $exe = "$PWD\$env:NAME\orca-slicer.exe"
+          New-Item -ItemType Directory out | Out-Null
+          foreach ($do in @("--info"), @("--slice", "0", "--outputdir", "$PWD\out")) {
+            $p = Start-Process $exe -ArgumentList ($do + "tests\data\test_stl\ASCII\20mmbox-LF.stl") -Wait -PassThru -RedirectStandardOutput log.txt -RedirectStandardError err.txt
+            "$do exit code $($p.ExitCode)"
+            Get-Content log.txt, err.txt -Tail 30
+            if ($p.ExitCode) { exit 1 }
+          }
+          Get-ChildItem out
+          if (-not (Test-Path out\*.gcode)) { exit 1 }
+      - name: Open the window
+        if: ${{ !cancelled() }}
+        run: |
+          Start-Process "$PWD\$env:NAME\orca-slicer.exe" -ArgumentList "--datadir", "$PWD\gui"
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep 2
+            $p = Get-Process orca-slicer -ErrorAction SilentlyContinue | Where-Object MainWindowTitle
+            if ($p -and $p.Responding) { $seen = $p.MainWindowTitle; "window: $seen"; Start-Sleep 20; break }
+          }
+          Get-Process | Where-Object { $_.Name -eq "orca-slicer" -or $_.MainWindowTitle } | Format-Table Name, Responding, MainWindowTitle
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object Drawing.Bitmap $b.Width, $b.Height
+          [Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+          $image.Save("$PWD\window.png")
+          if (-not $seen -or -not (Get-Process orca-slicer -ErrorAction SilentlyContinue)) { exit 1 }
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: window
+          path: window.png
+          if-no-files-found: ignore

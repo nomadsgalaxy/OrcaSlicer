@@ -261,6 +261,8 @@ HiveSession::HiveSession()
         m_credential = Hive::Credential::from_json(std::string(static_cast<const char*>(secret.GetData()), secret.GetSize()));
 }
 
+bool HiveSession::used() const { return !wxGetApp().app_config->get(ADDRESS_KEY).empty(); }
+
 bool HiveSession::sign_in(Hive::Credential credential)
 {
     m_credential = std::move(credential);
@@ -305,29 +307,35 @@ void HiveSession::expired(const std::string& token)
 
 void HiveSession::prepare_page(wxWebView* view, std::shared_ptr<bool> alive, bool fresh, std::function<void(std::string)> done)
 {
-    // On Linux every web view has its own cookies, so each one gets it.
-    const auto put = [view, alive, done](const std::string& address, const Hive::Cookie& cookie) {
-        set_cookie(view, address, cookie, [alive, done](bool ok) {
-            if (*alive)
-                done(ok ? std::string() : _u8L("OrcaSlicer couldn't open the farm's pages. Restart OrcaSlicer and try again."));
-        });
-    };
     // The server keeps four of these at a time and gives out 30 in ten minutes, so one serves for a while.
+    std::optional<Hive::Cookie> kept;
     if (!fresh && m_page_cookie && wxGetUTCTimeMillis() - m_page_since < 10 * 60 * 1000)
-        return put(m_credential.address, *m_page_cookie);
-    in_background(alive, [credential = m_credential]() { return std::make_pair(credential, Hive::page_session(credential)); },
-        [this, put, done](const std::pair<Hive::Credential, Hive::Reply>& got) {
-            const auto& [credential, reply] = got;
-            if (credential.token != m_credential.token)
+        kept = m_page_cookie;
+    struct Got { Hive::Credential credential; std::optional<Hive::Cookie> kept; Hive::Reply reply; };
+    in_background(alive, [credential = m_credential, kept]() {
+            if (kept && Hive::page_session_works(credential.address, *kept))
+                return Got{credential, kept, {}};
+            return Got{credential, {}, Hive::page_session(credential)};
+        },
+        [this, view, alive, done = std::move(done)](const Got& got) {
+            if (got.credential.token != m_credential.token)
                 return;
-            if (reply.status == 401)
-                return expired(credential.token), done(reply.error());
-            const std::optional<Hive::Cookie> cookie = reply.ok() ? Hive::Cookie::parse_session(reply.body) : std::nullopt;
-            if (!cookie)
-                return done(reply.ok() ? _u8L("The farm gave an answer OrcaSlicer doesn't know.") : reply.error());
-            m_page_cookie = cookie;
-            m_page_since  = wxGetUTCTimeMillis();
-            put(credential.address, *cookie);
+            std::optional<Hive::Cookie> cookie = got.kept;
+            if (!cookie) {
+                if (got.reply.status == 401)
+                    return expired(got.credential.token), done(got.reply.error());
+                if (got.reply.ok())
+                    cookie = Hive::Cookie::parse_session(got.reply.body);
+                if (!cookie)
+                    return done(got.reply.ok() ? _u8L("The farm gave an answer OrcaSlicer doesn't know.") : got.reply.error());
+                m_page_cookie = cookie;
+                m_page_since  = wxGetUTCTimeMillis();
+            }
+            // On Linux every web view has its own cookies, so each one gets it.
+            set_cookie(view, got.credential.address, *cookie, [alive, done](bool ok) {
+                if (*alive)
+                    done(ok ? std::string() : _u8L("OrcaSlicer couldn't open the farm's pages. Restart OrcaSlicer and try again."));
+            });
         });
 }
 
@@ -488,7 +496,9 @@ void HiveFarmPanel::begin_sign_in()
         const Hive::Reply                  start   = Hive::start_pairing(address);
         const std::optional<Hive::Pairing> pairing = start.ok() ? Hive::Pairing::parse(start.body) : std::nullopt;
         if (!pairing)
-            return fail(start.status == 0 ? (boost::format(_u8L("There's no answer from %1%. Check the address and that this computer is on the network.")) % address).str() :
+            return fail(start.status == 0 ? (boost::format(boost::starts_with(address, "https:") && !Hive::may_be_self_signed(address) ?
+                                            _u8L("%1% doesn't answer, or this computer doesn't trust its certificate. Check the address and that this computer is on the network.") :
+                                            _u8L("There's no answer from %1%. Check the address and that this computer is on the network.")) % address).str() :
                         start.status >= 300 && start.status < 400 ?
                                             (boost::format(_u8L("%1% sends OrcaSlicer on to another address. Type the address your browser shows for the farm.")) % address).str() :
                         start.ok() || start.status == 404 || start.status == 405 ?

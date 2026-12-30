@@ -23,7 +23,7 @@ namespace Slic3r { namespace Hive {
 
 #define CONNECTOR "com.github.aux.prusa3d.prusaslicer3-connector"
 const char* const PAGE_SELECT_PRINTER = "/m/" CONNECTOR "/select-printer?embed=1";
-const char* const PAGE_QUEUE          = "/m/com.github.aux.prusa-research.printfarm";
+const char* const PAGE_QUEUE          = "/m/com.github.aux.prusa-research.printfarm/queue";
 static const char* const API          = "/api/v1/modules/" CONNECTOR;
 static const char* const PAIRINGS     = "/api/v1/auth/app-pairings";
 
@@ -91,7 +91,7 @@ bool may_be_self_signed(const std::string& address)
     return boost::starts_with(address, "https://") && (host == "farm.local" || is_private_ip(host));
 }
 
-std::string sent_page(const std::string& address, const std::string& token) { return address + "/m/" CONNECTOR "/sent?job=" + token; }
+std::string sent_page(const std::string& address, const std::string& token) { return address + "/m/" CONNECTOR "/sent?job=" + token.substr(std::string("farm-").size()); }
 
 std::string Credential::to_json() const
 {
@@ -333,6 +333,13 @@ Reply account(const Credential& c) { return get(c, std::string(API) + "/account/
 Reply printers(const Credential& c) { return get(c, std::string(API) + "/connect/slicer/v2/printers"); }
 Reply page_session(const Credential& c) { return post(c.address, std::string(PAIRINGS) + "/session", json::object(), c.token); }
 
+bool page_session_works(const std::string& address, const Cookie& session)
+{
+    Http http = Http::get(address + API + "/account/api/v1/me/");
+    http.header("Cookie", session.name + "=" + session.value).timeout_connect(10).timeout_max(30);
+    return run(std::move(http), address, {}).ok();
+}
+
 Reply revoke(const Credential& c)
 {
     Http http = Http::del(c.address + "/api/v1/auth/credentials/" + Http::url_encode(c.id));
@@ -379,7 +386,8 @@ bool FarmHost::upload(PrintHostUpload data, ProgressFn progress_fn, ErrorFn erro
             moved     = p.ulnow;
             last_move = Clock::now();
         }
-        progress_fn(std::move(p), cancel);
+        // OrcaSlicer calls 100% completed, and it isn't before the farm took the file.
+        progress_fn(p.ultotal > 0 && p.ulnow >= p.ultotal ? Http::Progress(0, 0, 100, 99, nothing) : std::move(p), cancel);
         cancelled = cancelled || cancel;
         // A pulled cable doesn't end a transfer by itself.
         if (!cancel && Clock::now() - last_move > std::chrono::seconds(stall_seconds))

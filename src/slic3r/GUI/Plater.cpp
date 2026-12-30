@@ -21110,11 +21110,12 @@ void Plater::send_to_farm()
         abrasive.push_back(hrc != nullptr && !hrc->values.empty() && hrc->get_at(i) >= 40);
         high_flow.push_back(printer.opt_string("printer_notes").find("HF_NOZZLE") != std::string::npos);
     }
-    const auto answer = hive_send_window(this, {{"printerUuid", HiveSession::get().printer_uuid}, {"filename", file.filename().string()},
+    auto answer = hive_send_window(this, {{"printerUuid", HiveSession::get().printer_uuid}, {"filename", file.filename().string()},
         {"printerModel", Hive::farm_model(printer)}, {"nozzle_diameter", diameters}, {"material", materials},
         {"filament_abrasive", abrasive}, {"high_flow", high_flow}, {"multiple_beds", false}});
     if (!answer)
         return;
+    (*answer)["printer_model"] = Hive::farm_model(printer); // so the farm can say no before a big file is sent
 
     const Hive::Credential farm  = HiveSession::get().credential();
     const std::string      token = answer->value("printer_uuid", "");

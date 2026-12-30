@@ -30,6 +30,8 @@ public:
     static HiveSession& get();
 
     bool                    signed_in() const { return m_credential.valid(); }
+    // Somebody signed in to a farm on this computer before.
+    bool                    used() const;
     const Hive::Credential& credential() const { return m_credential; }
 
     // False when the system's secret store didn't take it: the sign-in then ends with the program.

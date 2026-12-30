@@ -4487,8 +4487,8 @@ void MainFrame::set_print_button_to_default(PrintSelectType select_type)
     PrintSelectType remembered;
     if (get_remembered_print_select(remembered))
         select_type = remembered;
-    else if (select_type == eExportGcode && HiveSession::get().signed_in())
-        select_type = eSendToFarm; // no printer of its own is set up
+    else if (select_type == eExportGcode && HiveSession::get().used())
+        select_type = eSendToFarm; // no printer of its own is set up. Signed out, it leads to the sign-in.
 
     if (select_type == eUploadGcode)
         return; // unsupported: no dropdown entry exists for this action

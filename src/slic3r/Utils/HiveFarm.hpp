@@ -34,6 +34,7 @@ bool is_farm_url(const std::string& url, const std::string& address);
 // The farm may show a certificate of its own at farm.local, or at a private IP address when that was typed.
 // At any other name the certificate is checked, because the sign-in travels over that connection.
 bool may_be_self_signed(const std::string& address);
+// `token` is one is_queue_token() takes.
 std::string sent_page(const std::string& address, const std::string& token);
 
 struct Credential
@@ -112,6 +113,8 @@ Reply poll_pairing(const std::string& address, const std::string& device_code, c
 Reply account(const Credential& credential);
 Reply printers(const Credential& credential);
 Reply page_session(const Credential& credential);
+// A page that gets a session the farm ended waits for a better one without a word.
+bool  page_session_works(const std::string& address, const Cookie& session);
 Reply revoke(const Credential& credential);
 
 // Puts one file in the farm's queue. The farm decides when and where it prints.

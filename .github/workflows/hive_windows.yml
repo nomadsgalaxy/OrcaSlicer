@@ -54,7 +54,7 @@ jobs:
           $part = "tests\data\test_stl\ASCII\20mmbox-LF.stl"
           $presets = "$PWD\resources\profiles\BBL" # the sample presets of upstream's own command line tests
           $settings = "$presets\machine\Bambu Lab P1S 0.4 nozzle.json;$presets\process\0.20mm Standard @BBL X1C.json"
-          foreach ($do in "--info", "--load-settings `"$settings`" --load-filaments `"$presets\filament\Bambu PLA Basic @BBL X1C.json`" --slice 0 --outputdir `"$PWD\out`"") {
+          foreach ($do in "--info", "--load-settings `"$settings`" --load-filaments `"$presets\filament\Bambu PLA Basic @BBL P1S 0.4 nozzle.json`" --slice 0 --outputdir `"$PWD\out`"") {
             $p = Start-Process $exe -ArgumentList "$do $part" -Wait -PassThru -RedirectStandardOutput log.txt -RedirectStandardError err.txt
             "$do exit code $($p.ExitCode)"
             Get-Content log.txt, err.txt -Tail 30

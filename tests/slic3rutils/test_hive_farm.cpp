@@ -40,6 +40,7 @@ TEST_CASE("Hive farm: the address a person types", "[HiveFarm]")
     CHECK_FALSE(is_farm_url("http://farm.local.evil.example/", "http://farm.local"));
     CHECK_FALSE(is_farm_url("http://farm.local:8080/", "http://farm.local"));
     CHECK_FALSE(is_farm_url("http://farm.local/", ""));
+    CHECK(sent_page("http://farm.local", "farm-0123456789abcdef0123456789abcdef") == "http://farm.local/m/com.github.aux.prusa3d.prusaslicer3-connector/sent?job=0123456789abcdef0123456789abcdef");
 }
 
 TEST_CASE("Hive farm: where a certificate of its own is fine", "[HiveFarm]")
@@ -138,7 +139,7 @@ struct Farm
     std::vector<Request>     requests;
     std::vector<std::string> errors;
     unsigned                 last_status = 0;
-    bool                     cancel_told = false;
+    bool                     cancel_told = false, said_completed = false;
 
     bool send(const std::string& uuid, std::function<bool(size_t)> cancel = nullptr)
     {
@@ -158,7 +159,8 @@ struct Farm
         c.token   = "synthetic";
         FarmHost host(c, {{"action", "PRINT"}, {"printer_uuid", uuid}, {"sender", "Sam"}, {"team_id", 1}, {"data", {{"sender", "Sam"}}}}, [this](bool, unsigned status) { last_status = status; });
         host.retry_seconds = 5;
-        return host.upload(data, [&](Http::Progress, bool& stop_it) {
+        return host.upload(data, [&](Http::Progress p, bool& stop_it) {
+            if (p.ultotal > 0 && p.ulnow >= p.ultotal) said_completed = true;
             if (stop_it) cancel_told = true;
             else if (cancel && cancel(requests.size())) stop_it = true;
         }, [this](wxString error) { errors.push_back(error.ToStdString()); }, nullptr);
@@ -197,6 +199,7 @@ TEST_CASE("Hive farm: a file goes to the queue and nowhere else", "[HiveFarm]")
     SECTION("the farm gets what its window answered, then the file") {
         REQUIRE(farm.send(TOKEN));
         REQUIRE(farm.requests.size() == 2);
+        CHECK_FALSE(farm.said_completed); // the queue says so itself when upload() returns true
         const json body = json::parse(farm.requests[0].body());
         CHECK(farm.requests[0].target() == "/api/v1/modules/com.github.aux.prusa3d.prusaslicer3-connector/connect/app/users/teams/1/uploads");
         CHECK((body["printer_uuid"] == TOKEN && body["sender"] == "Sam" && body["filename"] == "cube.gcode" && body["size"] == 13 && !body.contains("data")));

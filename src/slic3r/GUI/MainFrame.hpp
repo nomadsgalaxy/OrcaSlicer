@@ -499,7 +499,7 @@ public:
     void fit_tab_labels(); // ORCA
     // True while either of the two tabs backed by m_plater is selected.
     bool is_prepare_or_preview_tab() const;
-    // Hive: the print button offers the farm first while somebody is signed in to it.
+    // Hive: the print button offers the farm first once somebody signed in to it.
     void farm_sign_in_changed();
 
     PluginPages& plugin_pages() { return m_plugin_pages; }

@@ -185,7 +185,7 @@ struct Farm
         const ScopeGuard stop([&] { io.stop(); server.join(); });
 
         const ScopedTemporaryFile file;
-        boost::filesystem::ofstream(file.path()) << "; test plate\n";
+        boost::filesystem::ofstream(file.path(), std::ios::binary) << "; test plate\n";
         PrintHostUpload data;
         data.source_path = file.path();
         data.upload_path = "cube.gcode";

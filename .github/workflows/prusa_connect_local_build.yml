@@ -1,0 +1,65 @@
+# Test builds of the prusa-connect-local branch on this fork, with the upstream build steps. Not part of the pull request.
+name: Prusa Connect Local test build
+
+on:
+  push:
+    branches:
+      - prusa-connect-local-build
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+      arch: x64
+      compiler: clang
+  windows_tests:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            tests/data
+            resources
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ github.sha }}-tests-windows-x64
+      - run: |
+          tar -xf build_tests.tar
+          $exe = (Get-ChildItem build/tests -Recurse -Filter slic3rutils_tests.exe)[0].FullName
+          & $exe "[PrintHost]" --reporter "console::colour-mode=none" --durations yes
+          exit $LASTEXITCODE
+  windows_window:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: OrcaSlicer_Windows_*_x64_portable
+          merge-multiple: true
+          path: OrcaSlicer-prusa-connect-local
+      - name: Open the window
+        run: |
+          Start-Process "$PWD\OrcaSlicer-prusa-connect-local\orca-slicer.exe" -ArgumentList "--datadir", "$PWD\gui"
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep 2
+            $p = Get-Process orca-slicer -ErrorAction SilentlyContinue | Where-Object MainWindowTitle
+            if ($p -and $p.Responding) { "window: $($p.MainWindowTitle)"; exit 0 }
+          }
+          exit 1
+      - if: ${{ !cancelled() }}
+        run: 7z a -tzip OrcaSlicer-prusa-connect-local.zip OrcaSlicer-prusa-connect-local
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: OrcaSlicer-prusa-connect-local-windows
+          path: OrcaSlicer-prusa-connect-local.zip

@@ -754,7 +754,7 @@ static std::optional<LoadedHeads> take_over_heads(std::vector<Hive::Head> heads,
 
     // Work it all out first, so nothing has changed yet when the person says no.
     LoadedHeads              out;
-    wxString                 numbers, notes, no_color;
+    wxString                 numbers, checks, notes, no_color;
     const size_t             physical = std::max<size_t>(bundle.num_physical_filaments(), 1);
     std::vector<std::string> slots;
     for (size_t i = 0; i < heads.size(); ++i) {
@@ -774,8 +774,10 @@ static std::optional<LoadedHeads> take_over_heads(std::vector<Hive::Head> heads,
             by_hand(format_wxstr(_L("%1% is empty, or the farm doesn't know what's on it."), where));
         else if (now == nullptr || !now->is_compatible || !boost::iequals(now->config.opt_string("filament_type", 0u), head.type)) {
             const Preset* best = best_for(head.type);
-            if (best == nullptr && (best = best_for(Hive::plainer_type(head.type))) != nullptr)
-                notes += "\n" + format_wxstr(_L("%1% has %2%. OrcaSlicer has no preset for that, so it uses %3%. Check it before you print."), where, head.type, short_name(best->name));
+            if (best == nullptr && (best = best_for(Hive::plainer_type(head.type))) != nullptr) {
+                checks += (checks.empty() ? "" : ", ") + number;
+                notes += "\n" + format_wxstr(_L("%1% has %2%. OrcaSlicer has no preset for that, so it uses %3%."), where, head.type, short_name(best->name));
+            }
             if (best == nullptr)
                 by_hand(format_wxstr(_L("%1% has %2%, and OrcaSlicer has no filament preset for it."), where, head.type));
             else
@@ -824,10 +826,16 @@ static std::optional<LoadedHeads> take_over_heads(std::vector<Hive::Head> heads,
     wxGetApp().obj_list()->update_filament_colors();
     sidebar.update_dynamic_filament_list();
     // The numbers come first, because a long notification shows two lines until somebody opens it.
-    if (!notes.empty())
-        out.by_hand = (numbers.empty()     ? format_wxstr(_L("%1%: check the filaments."), printer) :
-                       heads.size() == 1   ? format_wxstr(_L("%1%: set the filament yourself."), printer) :
-                                             format_wxstr(_L("%1%: set the filament of these heads yourself: %2%."), printer, numbers)) + notes;
+    if (heads.size() == 1 && !notes.empty())
+        out.by_hand = from_u8(printer) + ":" + notes;
+    else if (!notes.empty()) {
+        out.by_hand = from_u8(printer) + ".";
+        if (!numbers.empty())
+            out.by_hand += " " + format_wxstr(_L("Set these heads yourself: %1%."), numbers);
+        if (!checks.empty())
+            out.by_hand += " " + format_wxstr(_L("Check these heads: %1%."), checks);
+        out.by_hand += notes;
+    }
     return out;
 }
 

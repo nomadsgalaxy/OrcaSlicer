@@ -880,9 +880,9 @@ public:
         : DPIDialog(parent, wxID_ANY, _L("Load filaments from a farm printer"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
         , m_model(Hive::farm_model(wxGetApp().preset_bundle->printers.get_edited_preset().config))
     {
-        m_list    = new wxDataViewListCtrl(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(640, 220)));
+        m_list    = new wxDataViewListCtrl(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(780, 220)));
         m_note    = new Label(this, _L("Asking the farm…"));
-        m_buttons = new DialogButtons(this, {L("Load filaments"), "Cancel"});
+        m_buttons = new DialogButtons(this, {L("Load filaments"), "Cancel"}, _L("Load filaments"));
         m_load    = m_buttons->GetButtonFromIndex(0);
         m_load->SetId(wxID_OK);
         m_load->Disable();
@@ -943,6 +943,7 @@ private:
                 m_printers.push_back(std::move(p));
             } else
                 ++m_others;
+        std::sort(m_printers.begin(), m_printers.end(), [](const Hive::Printer& a, const Hive::Printer& b) { return a.name < b.name; });
         if (loads.ok()) // without it only the colors of some printers are missing
             Hive::add_loads(m_printers, loads.body);
         if (m_printers.empty())
@@ -950,7 +951,7 @@ private:
         m_list->AppendTextColumn(_L("Printer"), wxDATAVIEW_CELL_INERT, FromDIP(150));
         m_list->AppendTextColumn(_L("State"), wxDATAVIEW_CELL_INERT, FromDIP(70));
         for (size_t i = 0; i < heads; ++i)
-            m_list->AppendIconTextColumn(heads == 1 ? _L("Filament") : format_wxstr(_L("Head %1%"), i + 1), wxDATAVIEW_CELL_INERT, FromDIP(100));
+            m_list->AppendIconTextColumn(heads == 1 ? _L("Filament") : format_wxstr(_L("Head %1%"), i + 1), wxDATAVIEW_CELL_INERT, FromDIP(135));
         int first = wxNOT_FOUND;
         for (const Hive::Printer& p : m_printers) {
             wxVector<wxVariant> row;

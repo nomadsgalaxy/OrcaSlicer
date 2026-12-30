@@ -197,6 +197,8 @@ enum class NotificationType
     // Active preset references a capability the installed+loaded plugin does not provide (outdated
     // plugin). Informational; cannot be auto-resolved; persistent, blocks slicing.
     OrcaPluginCapabilityUnavailableError,
+    // What was loaded from a Hive farm printer. The next load replaces it.
+    HiveFarmFilaments,
     NotificationTypeCount
 
 };

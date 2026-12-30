@@ -841,11 +841,11 @@ static std::optional<LoadedHeads> take_over_heads(std::vector<Hive::Head> heads,
 
 static void tell_loaded(const wxString& done, const LoadedHeads& loaded)
 {
+    using Level = NotificationManager::NotificationLevel;
     NotificationManager& notes = *wxGetApp().plater()->get_notification_manager();
-    if (loaded.by_hand.empty())
-        notes.push_notification(into_u8(done));
-    else
-        notes.push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel, into_u8(loaded.by_hand));
+    notes.close_notification_of_type(NotificationType::HiveFarmFilaments); // about slots that just changed again
+    const bool fine = loaded.by_hand.empty();
+    notes.push_notification(NotificationType::HiveFarmFilaments, fine ? Level::RegularNotificationLevel : Level::WarningNotificationLevel, into_u8(fine ? done : loaded.by_hand));
 }
 
 void HiveFarmPanel::pick_printer(const std::string& uuid)

@@ -71,7 +71,21 @@ jobs:
         with:
           name: ${{ env.NAME }}
           path: ${{ env.NAME }}.zip*
+      - name: Unpack and start it the way the install script does
+        shell: powershell # 5.1, as on the shared PC
+        run: |
+          "PowerShell $($PSVersionTable.PSVersion)"
+          $ErrorActionPreference = 'Stop'
+          $to = "$env:LOCALAPPDATA\Hive76\orcaslicer-hive-tmp"
+          Expand-Archive "$env:NAME.zip" $to
+          $files = @(Get-ChildItem $to -Recurse -File).Count
+          $expected = @(Get-ChildItem $env:NAME -Recurse -File).Count
+          "unpacked $files of $expected files"
+          $p = Start-Process "$to\$env:NAME\orca-slicer.exe" '--help' -Wait -PassThru -WindowStyle Hidden
+          "exit code: '$($p.ExitCode)'"
+          if ($files -ne $expected -or $p.ExitCode -ne 0) { exit 1 }
       - name: Read and slice an STL file
+        if: ${{ !cancelled() }}
         run: |
           $exe = "$PWD\$env:NAME\orca-slicer.exe"
           New-Item -ItemType Directory out | Out-Null

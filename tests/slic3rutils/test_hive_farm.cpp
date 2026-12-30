@@ -126,6 +126,9 @@ TEST_CASE("Hive farm: a farm preset has no way past the queue", "[HiveFarm]")
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_key_value("print_host", new ConfigOptionString("192.168.1.30"));
+    for (const char* key : {"printhost_apikey", "printhost_cafile", "printhost_port"})
+        config.set_key_value(key, new ConfigOptionString());
+    config.set_key_value("printhost_ssl_ignore_revoke", new ConfigOptionBool(false));
     CHECK_FALSE(queue_only(config));
     CHECK(std::unique_ptr<PrintHost>(PrintHost::get_print_host(&config)) != nullptr);
     config.set_key_value("printer_notes", new ConfigOptionString("PRINTER_MODEL_MK4S\nHIVE_FARM_QUEUE_ONLY"));

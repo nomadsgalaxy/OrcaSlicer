@@ -62,7 +62,8 @@ struct FarmThread
     std::thread                        thread;
     std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
 };
-static std::list<FarmThread> s_workers; // main thread only
+// Main thread only. Never destroyed, because an exit without hive_shutdown() would abort on a thread that still runs.
+static std::list<FarmThread>& s_workers = *new std::list<FarmThread>;
 
 static void start_worker(std::function<void()> work)
 {
@@ -713,12 +714,12 @@ static const Preset* preset_of(const Hive::Printer& printer)
 }
 
 // Puts what is on the heads of a printer into the filament slots, once. What the person picks after that stays.
-// Returns a line for each head that has to be set by hand.
-static wxString take_over_heads(std::vector<Hive::Head> heads)
+// Returns what is left to do by hand, or nothing.
+static wxString take_over_heads(std::vector<Hive::Head> heads, const std::string& printer)
 {
     PresetBundle&     bundle  = *wxGetApp().preset_bundle;
     static const char UNKNOWN[] = "#CECECE"; // the color of a new slot
-    wxString          left;
+    wxString          left, numbers;
     heads.resize(std::max(heads.size(), bundle.printers.get_edited_preset().config.option<ConfigOptionFloats>("nozzle_diameter")->values.size()));
     if (bundle.filament_presets.size() < heads.size())
         bundle.set_num_filaments(unsigned(heads.size()), UNKNOWN);
@@ -728,6 +729,7 @@ static wxString take_over_heads(std::vector<Hive::Head> heads)
     for (size_t i = 0; i < heads.size() && i < bundle.filament_presets.size(); ++i) {
         // A slot can't be empty, so it keeps its preset, without the color of the last printer.
         const auto by_hand = [&](const wxString& why) {
+            numbers += (numbers.empty() ? "" : ", ") + std::to_string(i + 1);
             left += "\n" + why + " " + format_wxstr(_L("Its slot still has %1%. Pick what you want to print with."), bundle.filament_presets[i]);
             if (heads[i].color.empty())
                 heads[i].color = UNKNOWN;
@@ -768,7 +770,8 @@ static wxString take_over_heads(std::vector<Hive::Head> heads)
     plater->update_filament_colors_in_full_config();
     wxGetApp().obj_list()->update_filament_colors();
     sidebar.update_dynamic_filament_list();
-    return left;
+    // The numbers come first, because a long notification shows two lines until somebody opens it.
+    return left.empty() ? left : format_wxstr(_L("%1%: set the filament of these heads yourself: %2%."), printer, numbers) + left;
 }
 
 void HiveFarmPanel::pick_printer(const std::string& uuid)
@@ -791,14 +794,13 @@ void HiveFarmPanel::pick_printer(const std::string& uuid)
                 if (preset->name != wxGetApp().preset_bundle->printers.get_selected_preset_name() && !wxGetApp().get_tab(Preset::TYPE_PRINTER)->select_preset(preset->name))
                     return; // the person kept their unsaved changes
                 HiveSession::get().printer_uuid = uuid;
-                const wxString left = printer.model == "U1" ? take_over_heads(printer.heads) : wxString();
+                const wxString left = printer.model == "U1" ? take_over_heads(printer.heads, printer.name) : wxString();
                 wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
                 NotificationManager& notes = *wxGetApp().plater()->get_notification_manager();
                 if (left.empty())
                     notes.push_notification(into_u8(format_wxstr(_L("OrcaSlicer is set up for %1%."), printer.name)));
                 else
-                    notes.push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel,
-                                            into_u8(format_wxstr(_L("%1% is picked, but not every filament is set up."), printer.name) + left));
+                    notes.push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel, into_u8(left));
                 return;
             }
             show_error(nullptr, _L("The farm doesn't have this printer anymore. Reload the page."));

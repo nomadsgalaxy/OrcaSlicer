@@ -1,6 +1,10 @@
 #include <catch2/catch_all.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -13,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/HiveFarm.hpp"
 #include "test_utils.hpp"
 
@@ -31,8 +36,14 @@ TEST_CASE("Hive farm: the address a person types", "[HiveFarm]")
     CHECK(normalize_address("http://[fe80::1]:8081") == "http://[fe80::1]:8081");
     CHECK(normalize_address("farm") == "http://farm");
     CHECK(normalize_address("Farm.example.com/") == "https://farm.example.com");
-    CHECK(normalize_address("http://farm.example.com") == "http://farm.example.com");
-    for (const char* bad : {"", "   ", "ftp://farm", "http://", "farm local", "http://me:secret@farm", "farm?x", "farm#x", "farm:0", "farm:99999", "farm\\x", "farm\nx"})
+    // The key would travel in the clear, so only the local network gets http.
+    CHECK(normalize_address("http://farm.example.com") == "https://farm.example.com");
+    CHECK(normalize_address("HTTP://8.8.8.8:8080/x") == "https://8.8.8.8:8080/x");
+    CHECK(normalize_address("134744072") == "https://134744072"); // 8.8.8.8 as one number
+    CHECK(normalize_address("http://[2606:4700::1]") == "https://[2606:4700::1]");
+    CHECK(normalize_address("http://10.76.0.104") == "http://10.76.0.104");
+    CHECK(normalize_address("farm.local.example.com") == "https://farm.local.example.com");
+    for (const char* bad : {"", "   ", "ftp://farm", "http://", "farm local", "http://me:secret@farm", "farm?x", "farm#x", "farm:0", "farm:99999", "farm\\x", "farm\nx", "farm/a/../b"})
         CHECK(normalize_address(bad).empty());
 
     CHECK(is_farm_url("http://farm.local/m/x", "http://farm.local"));
@@ -111,6 +122,18 @@ TEST_CASE("Hive farm: printers and what is on their heads", "[HiveFarm]")
     CHECK(filament_rank("Generic PETG @U1", "PETG", "PLA", true) == 0);
 }
 
+TEST_CASE("Hive farm: a farm preset has no way past the queue", "[HiveFarm]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("print_host", new ConfigOptionString("192.168.1.30"));
+    CHECK_FALSE(queue_only(config));
+    CHECK(std::unique_ptr<PrintHost>(PrintHost::get_print_host(&config)) != nullptr);
+    config.set_key_value("printer_notes", new ConfigOptionString("PRINTER_MODEL_MK4S\nHIVE_FARM_QUEUE_ONLY"));
+    CHECK(queue_only(config));
+    CHECK(PrintHost::get_print_host(&config) == nullptr);
+    CHECK_FALSE(queue_only(DynamicPrintConfig()));
+}
+
 TEST_CASE("Hive farm: the page session and the error texts", "[HiveFarm]")
 {
     const auto cookie = Cookie::parse_session(R"({"cookie":{"name":"pcl_session","value":"v","path":"/","http_only":true,"secure":false,"same_site":"Lax"}})");
@@ -139,6 +162,15 @@ struct Farm
     std::vector<Request>     requests;
     std::vector<std::string> errors;
     unsigned                 last_status = 0;
+    FarmHost::Result         result = FarmHost::Result::NotSent;
+    bool                     cancelled = false;
+    std::string              address;
+    // The record of unanswered sends goes here.
+    const std::string        old_data_dir = data_dir();
+    const boost::filesystem::path folder = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("hive-farm-%%%%%%%%");
+
+    Farm() { boost::filesystem::create_directories(folder); set_data_dir(folder.string()); }
+    ~Farm() { set_data_dir(old_data_dir); boost::filesystem::remove_all(folder); }
     bool                     cancel_told = false, said_completed = false;
 
     bool send(const std::string& uuid, std::function<bool(size_t)> cancel = nullptr)
@@ -157,7 +189,9 @@ struct Farm
         Credential c;
         c.address = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
         c.token   = "synthetic";
-        FarmHost host(c, {{"action", "PRINT"}, {"printer_uuid", uuid}, {"sender", "Sam"}, {"team_id", 1}, {"data", {{"sender", "Sam"}}}}, [this](bool, unsigned status) { last_status = status; });
+        c.user    = "sam";
+        address   = c.address;
+        FarmHost host(c, {{"action", "PRINT"}, {"printer_uuid", uuid}, {"sender", "Sam"}, {"team_id", 1}, {"data", {{"sender", "Sam"}}}}, [this](FarmHost::Result r, bool stopped, unsigned status) { result = r; cancelled = stopped; last_status = status; });
         host.retry_seconds = 5;
         return host.upload(data, [&](Http::Progress p, bool& stop_it) {
             if (p.ultotal > 0 && p.ulnow >= p.ultotal) said_completed = true;
@@ -262,4 +296,105 @@ TEST_CASE("Hive farm: when sending goes wrong", "[HiveFarm]")
         CHECK(farm.errors.empty());
         CHECK(farm.requests.size() == 1);
     }
+}
+
+TEST_CASE("Hive farm: a send without an answer may be in the queue", "[HiveFarm]")
+{
+    using Result = FarmHost::Result;
+    Farm farm;
+    bool in_queue_now = false, checks_answer = true;
+    // The farm takes the file, and the answer never arrives.
+    farm.answer = [&](const Farm::Request& r, size_t) {
+        if (r.method() == http::verb::get)
+            return checks_answer ? Farm::Answer{200, in_queue_now ? R"({"prints":[{"name":"cube.gcode","order_id":"A-1"}]})" : R"({"prints":[{"name":"cube.gcode","order_id":""}]})"} : Farm::Answer{503, ""};
+        return r.method() == http::verb::post ? Farm::Answer{farm.requests.empty() ? 201u : 403u, R"({"id":7})"} : Farm::Answer{0, {}, true};
+    };
+    const auto asked = [&] { return std::count_if(farm.requests.begin(), farm.requests.end(), [](const Farm::Request& r) { return r.method() == http::verb::get; }); };
+
+    SECTION("the farm knows the print by its token") {
+        in_queue_now = true;
+        CHECK(farm.send(TOKEN));
+        CHECK(farm.result == Result::Queued);
+        CHECK(farm.errors.empty());
+        CHECK(farm.requests.back().target() == "/api/v1/modules/com.github.aux.prusa3d.prusaslicer3-connector/farm/sent/0123456789abcdef0123456789abcdef");
+        CHECK(unanswered_sends().size() == 1); // until the person was told
+        forget_send(TOKEN);
+        CHECK(unanswered_sends().empty());
+    }
+    SECTION("nobody knows, so the person has to look") {
+        checks_answer = GENERATE(true, false);
+        CHECK_FALSE(farm.send(TOKEN));
+        CHECK(farm.result == Result::Unknown);
+        REQUIRE(farm.errors.size() == 1);
+        CHECK(farm.errors[0].find("may already be in its queue") != std::string::npos);
+        CHECK(asked() == 3);
+        const auto left = unanswered_sends();
+        REQUIRE(left.size() == 1);
+        CHECK((left[0].token == TOKEN && left[0].address == farm.address && left[0].user == "sam" && left[0].name == "cube.gcode" && left[0].old));
+        boost::filesystem::ifstream in(farm.folder / "hive_sends.json");
+        CHECK(std::string(std::istreambuf_iterator<char>(in), {}).find("synthetic") == std::string::npos); // no key on disk
+    }
+    SECTION("cancelled after the file went out") {
+        in_queue_now = GENERATE(true, false);
+        farm.answer = [&, before = farm.answer](const Farm::Request& r, size_t n) {
+            if (r.method() == http::verb::put)
+                std::this_thread::sleep_for(std::chrono::seconds(3)); // the farm still reads it
+            return before(r, n);
+        };
+        // requests.size() == 1: the file's request is running, and only its body is left to wait for
+        std::chrono::steady_clock::time_point since;
+        CHECK_FALSE(farm.send(TOKEN, [&](size_t n) {
+            if (n == 1 && since == std::chrono::steady_clock::time_point()) since = std::chrono::steady_clock::now();
+            return n == 1 && std::chrono::steady_clock::now() - since > std::chrono::milliseconds(800);
+        }));
+        CHECK(farm.cancelled);
+        CHECK(farm.errors.empty());
+        CHECK(farm.result == (in_queue_now ? Result::Queued : Result::Unknown));
+        CHECK(unanswered_sends().size() == 1);
+    }
+    SECTION("the farm said no, or never got the file: nothing to look for") {
+        const unsigned status = GENERATE(422u, 503u);
+        farm.answer = [status](const Farm::Request& r, size_t) { return r.method() == http::verb::post && status == 422 ? Farm::Answer{201, R"({"id":7})"} : Farm::Answer{status, ""}; };
+        CHECK_FALSE(farm.send(TOKEN));
+        CHECK(farm.result == Result::NotSent);
+        CHECK(unanswered_sends().empty());
+        CHECK(asked() == 0);
+    }
+    SECTION("the program closes") {
+        close_requests(true);
+        CHECK_FALSE(farm.send(TOKEN));
+        close_requests(false);
+        CHECK(farm.requests.empty());
+        CHECK(farm.errors.empty());
+    }
+}
+
+TEST_CASE("Hive farm: the record of unanswered sends", "[HiveFarm]")
+{
+    Farm farm;
+    CHECK(unanswered_sends().empty());
+    { boost::filesystem::ofstream(farm.folder / "hive_sends.json") << R"([{"token":"farm-../../x"}, 7, {"token":")" << TOKEN << R"(","name":"Zo\u00eb"}])"; }
+    REQUIRE(unanswered_sends().size() == 1);
+    CHECK(unanswered_sends()[0].name == "Zoë");
+    { boost::filesystem::ofstream(farm.folder / "hive_sends.json") << "half a fi"; }
+    CHECK(unanswered_sends().empty());
+    for (int i = 10; i < 40; ++i)
+        remember_send({"farm-000000000000000000000000000000" + std::to_string(i), "http://farm", "sam", "x"});
+    CHECK(unanswered_sends().size() == 20);
+    CHECK(unanswered_sends().back().token == "farm-00000000000000000000000000000039");
+}
+
+TEST_CASE("Hive farm: closing ends a request that waits", "[HiveFarm]")
+{
+    boost::asio::io_context io;
+    tcp::acceptor silent(io, {boost::asio::ip::make_address("127.0.0.1"), 0}); // takes the connection and never answers
+    Credential c;
+    c.address = "http://127.0.0.1:" + std::to_string(silent.local_endpoint().port());
+    c.token   = "synthetic";
+    const auto  start = std::chrono::steady_clock::now();
+    std::thread closer([] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); close_requests(true); });
+    CHECK(printers(c).status == 0);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
+    closer.join();
+    close_requests(false);
 }

@@ -36,7 +36,7 @@ public:
 
     // False when the system's secret store didn't take it: the sign-in then ends with the program.
     bool sign_in(Hive::Credential credential);
-    // Forgets the sign-in here, and on the farm too unless it already ended there.
+    // Forgets the sign-in here, and on the farm too unless it already ended there. The farm tab says when one of the two fails.
     void sign_out(bool tell_farm);
     // The farm answered 401 to `token`. Nothing happens when somebody signed in again since.
     void expired(const std::string& token);
@@ -75,6 +75,7 @@ private:
     void on_page_error(wxWebViewEvent& evt);
     void show_code_page();
     void pick_printer(const std::string& uuid);
+    void sign_in_worker(const std::string& address, std::shared_ptr<std::atomic<bool>> stop, std::shared_ptr<bool> alive);
 
     TextInput* m_address;
     Button *   m_sign_in, *m_browser, *m_printers, *m_queue, *m_reload, *m_sign_out;
@@ -83,11 +84,22 @@ private:
     wxWebView* m_pair_view{nullptr}; // made for the first sign-in
     wxTimer    m_timer;
     bool       m_configured{false};
+    unsigned   m_picks{0};
     std::string m_pair_page, m_wanted, m_pairing_address;
     std::set<std::string> m_pair_sites; // where the sign-in page went
     std::shared_ptr<std::atomic<bool>> m_stop; // set while a sign-in runs
     std::shared_ptr<bool>              m_alive{std::make_shared<bool>(true)};
 };
+
+// Runs `what` on the main thread, from any thread. False when the program is closing, and then it never runs.
+bool hive_on_main_thread(std::function<void()> what);
+// Ends the farm's background work and waits for it: about a second, or five when a sign-in is being revoked.
+void hive_shutdown();
+
+// Says how a send ended, with a link, and takes it off the record of unanswered ones.
+void hive_tell_sent(const Hive::Send& send, bool queued, bool cancelled = false);
+// Does that for what an earlier run left without an answer, if the same person is signed in.
+void hive_check_unanswered_sends();
 
 // The farm's send window. Returns what the farm's page answered, or nothing when it was closed.
 std::optional<nlohmann::json> hive_send_window(wxWindow* parent, const nlohmann::json& request);

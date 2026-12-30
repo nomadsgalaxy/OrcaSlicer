@@ -13895,8 +13895,19 @@ void Plater::priv::on_action_print_plate(SimpleEvent&)
     }
 }
 
+// A farm preset has one way to print, whatever button, shortcut or printer agent asks for it.
+static bool sent_to_farm_instead(Plater* plater)
+{
+    if (!Hive::queue_only(wxGetApp().preset_bundle->printers.get_edited_preset().config))
+        return false;
+    plater->send_to_farm();
+    return true;
+}
+
 void Plater::priv::open_machine_select_dialog(int plate_idx, PrintFromType print_type)
 {
+    if (sent_to_farm_instead(q))
+        return;
     // BBS
     if (!m_select_machine_dlg)
         m_select_machine_dlg = new SelectMachineDialog(q);
@@ -13907,6 +13918,8 @@ void Plater::priv::open_machine_select_dialog(int plate_idx, PrintFromType print
 
 void Plater::priv::on_action_send_to_multi_machine(SimpleEvent&)
 {
+    if (sent_to_farm_instead(q))
+        return;
     if (!m_send_multi_dlg)
         m_send_multi_dlg = new SendMultiMachinePage(q);
     m_send_multi_dlg->prepare(partplate_list.get_curr_plate_index());
@@ -13983,6 +13996,8 @@ int Plater::priv::update_print_required_data(Slic3r::DynamicPrintConfig config, 
 
 void Plater::priv::on_action_send_to_printer(bool isall)
 {
+    if (sent_to_farm_instead(q))
+        return;
 	if (!m_send_to_sdcard_dlg) m_send_to_sdcard_dlg = new SendToPrinterDialog(q);
     if (isall) {
         m_send_to_sdcard_dlg->prepare(PLATE_ALL_IDX);
@@ -21121,18 +21136,12 @@ void Plater::send_to_farm()
     const std::string      token = answer->value("printer_uuid", "");
     PrintHostJob job;
     job.upload_data.upload_path = file.filename();
-    job.printhost = std::make_unique<Hive::FarmHost>(farm, *answer, [farm, token, name = file.filename().string()](bool sent, unsigned status) {
-        wxGetApp().CallAfter([farm, token, name, sent, status]() {
+    job.printhost = std::make_unique<Hive::FarmHost>(farm, *answer, [farm, send = Hive::Send{token, farm.address, farm.user, file.filename().string()}](Hive::FarmHost::Result result, bool cancelled, unsigned status) {
+        hive_on_main_thread([farm, send, result, cancelled, status]() {
             if (status == 401)
                 HiveSession::get().expired(farm.token);
-            if (sent)
-                wxGetApp().plater()->get_notification_manager()->push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::RegularNotificationLevel,
-                    (boost::format(_u8L("%1% is in the farm's queue.")) % name).str(), _u8L("Open it"), [farm, token](wxEvtHandler*) {
-                        wxGetApp().mainframe->select_tab(TAB_ID_FARM);
-                        if (HiveFarmPanel* panel = HiveFarmPanel::ensure())
-                            panel->open(Hive::sent_page(farm.address, token));
-                        return true;
-                    });
+            if (result != Hive::FarmHost::Result::NotSent)
+                hive_tell_sent(send, result == Hive::FarmHost::Result::Queued, cancelled);
         });
     });
     p->export_gcode(fs::path(), false, std::move(job));
@@ -21144,6 +21153,8 @@ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
     DynamicPrintConfig* physical_printer_config = &Slic3r::GUI::wxGetApp().preset_bundle->printers.get_edited_preset().config;
     if (! physical_printer_config || p->model.objects.empty())
         return;
+    if (Hive::queue_only(*physical_printer_config))
+        return send_to_farm();
 
     PrintHostJob upload_job(physical_printer_config);
     if (upload_job.empty())

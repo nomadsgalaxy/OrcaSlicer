@@ -797,7 +797,7 @@ void PhysicalPrinterDialog::update_printers()
     wxArrayString printers;
     Field *rs = m_optgroup->get_field("printhost_port");
     try {
-        if (! host->get_printers(printers))
+        if (host == nullptr || ! host->get_printers(printers))
             printers.clear();
     } catch (const HostNetworkError &err) {
         printers.clear();

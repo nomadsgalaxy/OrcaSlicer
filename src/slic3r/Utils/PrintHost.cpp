@@ -46,6 +46,7 @@
 #include "ElegooLink.hpp"
 #include "3DPrinterOS.hpp"
 #include "Moonraker.hpp"
+#include "HiveFarm.hpp"
 
 namespace fs = boost::filesystem;
 using Slic3r::GUI::PrintHostQueueDialog;
@@ -57,6 +58,9 @@ PrintHost::~PrintHost() {}
 
 PrintHost* PrintHost::get_print_host(DynamicPrintConfig *config)
 {
+    if (Hive::queue_only(*config))
+        return nullptr; // nothing sends to a farm printer past the queue
+
     PrinterTechnology tech = ptFFF;
 
     {

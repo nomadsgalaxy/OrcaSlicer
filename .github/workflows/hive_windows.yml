@@ -28,7 +28,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: tests/data/test_stl
+          sparse-checkout: |
+            tests/data/test_stl
+            resources/profiles/BBL
       - uses: actions/download-artifact@v8
         with:
           pattern: OrcaSlicer_Windows_*_x64_portable
@@ -49,8 +51,11 @@ jobs:
         run: |
           $exe = "$PWD\$env:NAME\orca-slicer.exe"
           New-Item -ItemType Directory out | Out-Null
-          foreach ($do in @("--info"), @("--slice", "0", "--outputdir", "$PWD\out")) {
-            $p = Start-Process $exe -ArgumentList ($do + "tests\data\test_stl\ASCII\20mmbox-LF.stl") -Wait -PassThru -RedirectStandardOutput log.txt -RedirectStandardError err.txt
+          $part = "tests\data\test_stl\ASCII\20mmbox-LF.stl"
+          $presets = "$PWD\resources\profiles\BBL" # the sample presets of upstream's own command line tests
+          $settings = "$presets\machine\Bambu Lab P1S 0.4 nozzle.json;$presets\process\0.20mm Standard @BBL X1C.json"
+          foreach ($do in "--info", "--load-settings `"$settings`" --load-filaments `"$presets\filament\Bambu PLA Basic @BBL X1C.json`" --slice 0 --outputdir `"$PWD\out`"") {
+            $p = Start-Process $exe -ArgumentList "$do $part" -Wait -PassThru -RedirectStandardOutput log.txt -RedirectStandardError err.txt
             "$do exit code $($p.ExitCode)"
             Get-Content log.txt, err.txt -Tail 30
             if ($p.ExitCode) { exit 1 }

@@ -12,6 +12,9 @@ permissions:
 
 jobs:
   build:
+    permissions:
+      contents: read
+      actions: write # drops the previous compiler cache, or old ones push the libraries out of the 10 GB limit
     uses: ./.github/workflows/build_check_cache.yml
     with:
       os: windows-latest
@@ -30,7 +33,7 @@ jobs:
         with:
           sparse-checkout: |
             tests/data/test_stl
-            resources/profiles/BBL
+            resources/profiles
       - uses: actions/download-artifact@v8
         with:
           pattern: OrcaSlicer_Windows_*_x64_portable

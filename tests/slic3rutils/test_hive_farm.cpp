@@ -375,16 +375,53 @@ TEST_CASE("Hive farm: a send without an answer may be in the queue", "[HiveFarm]
 TEST_CASE("Hive farm: the record of unanswered sends", "[HiveFarm]")
 {
     Farm farm;
+    farm.answer = [](const Farm::Request& r, size_t) { return Farm::Answer{unsigned(r.method() == http::verb::post ? 201 : 200), R"({"id":7})"}; };
+    const auto file = farm.folder / "hive_sends.json", next = farm.folder / "hive_sends.json.new";
+    const auto read = [](const boost::filesystem::path& p) { boost::filesystem::ifstream in(p); return std::string(std::istreambuf_iterator<char>(in), {}); };
+    // The copies kept aside.
+    const auto aside = [&] {
+        std::vector<std::string> out;
+        for (const auto& f : boost::filesystem::directory_iterator(farm.folder))
+            if (f.path().filename().string().find("damaged") != std::string::npos) out.push_back(read(f.path()));
+        return out;
+    };
     CHECK(unanswered_sends().empty());
-    { boost::filesystem::ofstream(farm.folder / "hive_sends.json") << R"([{"token":"farm-../../x"}, 7, {"token":")" << TOKEN << R"(","name":"Zo\u00eb"}])"; }
-    REQUIRE(unanswered_sends().size() == 1);
-    CHECK(unanswered_sends()[0].name == "Zoë");
-    { boost::filesystem::ofstream(farm.folder / "hive_sends.json") << "half a fi"; }
-    CHECK(unanswered_sends().empty());
-    for (int i = 10; i < 40; ++i)
-        remember_send({"farm-000000000000000000000000000000" + std::to_string(i), "http://farm", "sam", "x"});
-    CHECK(unanswered_sends().size() == 20);
-    CHECK(unanswered_sends().back().token == "farm-00000000000000000000000000000039");
+
+    SECTION("nothing goes out when the record can't be written") {
+        SECTION("the file can't be made") { boost::filesystem::create_directories(next / "x"); }
+#ifdef __linux__
+        SECTION("the disk is full") { boost::filesystem::create_symlink("/dev/full", next); }
+#endif
+        SECTION("the old file can't be replaced") { boost::filesystem::create_directories(file / "x"); }
+        CHECK_FALSE(farm.send(TOKEN));
+        CHECK(farm.requests.empty());
+        REQUIRE(farm.errors.size() == 1);
+        CHECK(farm.errors[0].find("settings folder") != std::string::npos);
+    }
+    SECTION("an older record survives a send that can't be written") {
+        remember_send({"farm-00000000000000000000000000000001", "http://farm", "sam", "x"});
+        boost::filesystem::create_directories(next / "x");
+        CHECK_FALSE(farm.send(TOKEN));
+        CHECK(farm.requests.empty());
+        CHECK(unanswered_sends().size() == 1);
+    }
+    SECTION("no record is dropped to save space, and an existing file is replaced") {
+        for (int i = 10; i < 50; ++i)
+            remember_send({"farm-000000000000000000000000000000" + std::to_string(i), "http://farm", "sam", "x"});
+        CHECK(farm.send(TOKEN));
+        CHECK(unanswered_sends().size() == 41);
+    }
+    SECTION("a damaged file is kept aside") {
+        const std::string damaged = GENERATE(std::string("half a fi"), std::string(R"([{"token":"farm-../../x"}, 7, {"token":"farm-00000000000000000000000000000001","name":"Zo\u00eb"}])"));
+        const size_t      good    = damaged.front() == '[' ? 1 : 0;
+        { boost::filesystem::ofstream(file) << damaged; }
+        CHECK(unanswered_sends().size() == good);
+        if (good) CHECK(unanswered_sends()[0].name == "Zoë");
+        CHECK(aside().empty()); // looking changes nothing
+        CHECK(farm.send(TOKEN));
+        CHECK(aside() == std::vector<std::string>{damaged});
+        CHECK(unanswered_sends().size() == good + 1);
+    }
 }
 
 TEST_CASE("Hive farm: closing ends a request that waits", "[HiveFarm]")

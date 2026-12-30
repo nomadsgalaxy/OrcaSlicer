@@ -1,7 +1,11 @@
 #include "HiveFarm.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <mutex>
+#include <set>
 #include <thread>
 
 #include <boost/algorithm/string.hpp>
@@ -10,11 +14,13 @@
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <boost/regex.hpp>
 #include <nlohmann/json.hpp>
 
 #include "Http.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Utils.hpp"
 #include "slic3r/GUI/I18N.hpp"
 
 using nlohmann::json;
@@ -24,6 +30,7 @@ namespace Slic3r { namespace Hive {
 #define CONNECTOR "com.github.aux.prusa3d.prusaslicer3-connector"
 const char* const PAGE_SELECT_PRINTER = "/m/" CONNECTOR "/select-printer?embed=1";
 const char* const PAGE_QUEUE          = "/m/com.github.aux.prusa-research.printfarm/queue";
+const char* const PAGE_ORDERS         = "/m/com.github.aux.prusa-research.printfarm/orders";
 static const char* const API          = "/api/v1/modules/" CONNECTOR;
 static const char* const PAIRINGS     = "/api/v1/auth/app-pairings";
 
@@ -55,18 +62,23 @@ static std::string host_of(const std::string& url)
     return boost::regex_match(url, m, form) ? boost::to_lower_copy(boost::trim_copy_if(m[1].str(), boost::is_any_of("[]"))) : std::string();
 }
 
+// A name without a dot, or one that ends in .local, only means something in the local network.
+static bool is_local_host(const std::string& host)
+{
+    return is_private_ip(host) || boost::ends_with(host, ".local") ||
+           (!host.empty() && std::isalpha(static_cast<unsigned char>(host.front())) && host.find_first_of(".:") == std::string::npos);
+}
+
 std::string normalize_address(const std::string& typed)
 {
     std::string url = boost::trim_copy(typed);
-    if (url.find("://") == std::string::npos) {
+    if (url.find("://") == std::string::npos)
         url = "http://" + url;
-        const std::string host = host_of(url);
-        if (host.find('.') != std::string::npos && !boost::ends_with(host, ".local") && !is_private_ip(host))
-            url.insert(4, "s"); // the sign-in would cross the internet
-    }
+    if (boost::istarts_with(url, "http://") && !is_local_host(host_of(url)))
+        url.insert(4, "s"); // the sign-in would cross the internet
     static const boost::regex form(R"((https?)://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?((?:/[^\s?#@\\]*)?))", boost::regex::icase);
     boost::smatch m;
-    if (!boost::regex_match(url, m, form))
+    if (!boost::regex_match(url, m, form) || m[4].str().find("..") != std::string::npos)
         return {};
     const std::string scheme = boost::to_lower_copy(m[1].str());
     std::string       port   = m[3];
@@ -225,6 +237,12 @@ std::vector<Printer> parse_printers(const std::string& body)
     return out;
 }
 
+bool queue_only(const DynamicPrintConfig& printer)
+{
+    const auto* notes = printer.option<ConfigOptionString>("printer_notes");
+    return notes != nullptr && boost::contains(notes->value, "HIVE_FARM_QUEUE_ONLY");
+}
+
 std::string farm_model(const DynamicPrintConfig& printer)
 {
     if (const auto* start = printer.option<ConfigOptionString>("machine_start_gcode")) {
@@ -273,6 +291,11 @@ std::string untrusted_text()
                 "Check the address, or ask the person who runs the farm.");
 }
 
+std::string unknown_text(const std::string& name)
+{
+    return (boost::format(_u8L("The farm didn't answer, so %1% may already be in its queue. Check Orders on the farm before you send it again.")) % name).str();
+}
+
 std::string error_text(unsigned status, const std::string& body)
 {
     if (status == 0)
@@ -294,9 +317,15 @@ std::string error_text(unsigned status, const std::string& body)
     return (boost::format(_u8L("The farm refused this (HTTP %1%).")) % status).str();
 }
 
-static Reply run(Http http, const std::string& address, const std::string& token, const Http::ProgressFn& progress = nullptr)
+static std::atomic<bool> s_closing{false};
+void close_requests(bool close) { s_closing = close; }
+bool closing() { return s_closing; }
+
+static Reply run(Http http, const std::string& address, const std::string& token, const Http::ProgressFn& progress = nullptr, bool while_closing = false)
 {
     Reply reply;
+    if (s_closing && !while_closing)
+        return reply;
     if (!token.empty())
         http.header("Authorization", "Bearer " + token);
     http.header("Accept", "application/json")
@@ -307,8 +336,12 @@ static Reply run(Http http, const std::string& address, const std::string& token
             // Http only passes curl's code on inside the text. 60 is CURLE_PEER_FAILED_VERIFICATION.
             reply = {status, std::move(body), status == 0 && boost::contains(error, "[Error 60]")};
         });
-    if (progress)
-        http.on_progress(progress);
+    http.on_progress([&](Http::Progress p, bool& cancel) {
+        if (s_closing && !while_closing)
+            cancel = true;
+        else if (progress)
+            progress(std::move(p), cancel);
+    });
     http.perform_sync();
     return reply;
 }
@@ -332,10 +365,9 @@ Reply start_pairing(const std::string& address)
     return post(address, PAIRINGS, json::object({{"app_name", "OrcaSlicer Hive"}, {"scopes", json::array({"operate"})}}), {});
 }
 
-Reply poll_pairing(const std::string& address, const std::string& device_code, const std::atomic<bool>& stop)
+Reply poll_pairing(const std::string& address, const std::string& device_code)
 {
-    return post(address, std::string(PAIRINGS) + "/token", json::object({{"device_code", device_code}}), {},
-                [&stop](Http::Progress, bool& cancel) { cancel = cancel || stop; });
+    return post(address, std::string(PAIRINGS) + "/token", json::object({{"device_code", device_code}}), {});
 }
 
 Reply account(const Credential& c) { return get(c, std::string(API) + "/account/api/v1/me/"); }
@@ -353,7 +385,83 @@ Reply revoke(const Credential& c)
 {
     Http http = Http::del(c.address + "/api/v1/auth/credentials/" + Http::url_encode(c.id));
     http.timeout_connect(3).timeout_max(5);
-    return run(std::move(http), c.address, c.token);
+    return run(std::move(http), c.address, c.token, nullptr, true);
+}
+
+// ---- sends without an answer ----
+
+static std::mutex            s_sends_mutex;
+static std::set<std::string> s_sending; // shortcut: this run only, so a second OrcaSlicer that starts during a send takes it for an unanswered one
+
+static boost::filesystem::path sends_file() { return boost::filesystem::path(data_dir()) / "hive_sends.json"; }
+
+static std::vector<Send> load_sends()
+{
+    std::vector<Send>            out;
+    boost::nowide::ifstream      in(sends_file().string());
+    const json                   j = in ? json::parse(in, nullptr, false) : json();
+    if (j.is_array())
+        for (const json& s : j)
+            if (Send send{text(s, "token"), text(s, "address"), text(s, "user"), text(s, "name")}; FarmHost::is_queue_token(send.token))
+                out.push_back(std::move(send));
+    return out;
+}
+
+static void save_sends(const std::vector<Send>& sends)
+{
+    boost::system::error_code ec;
+    const auto file = sends_file(), next = boost::filesystem::path(file.string() + ".new");
+    if (sends.empty()) {
+        boost::filesystem::remove(file, ec);
+        return;
+    }
+    json j = json::array();
+    // Those of people who never came back don't pile up.
+    for (size_t i = sends.size() > 20 ? sends.size() - 20 : 0; i < sends.size(); ++i)
+        j.push_back({{"token", sends[i].token}, {"address", sends[i].address}, {"user", sends[i].user}, {"name", sends[i].name}});
+    boost::nowide::ofstream out(next.string());
+    out << j.dump(1, ' ', false, json::error_handler_t::replace);
+    out.close();
+    if (out)
+        boost::filesystem::rename(next, file, ec);
+    if (!out || ec)
+        BOOST_LOG_TRIVIAL(warning) << "Hive farm: the record of a running send can't be written";
+}
+
+static void change_sends(const std::string& token, const Send* added)
+{
+    std::lock_guard<std::mutex> lock(s_sends_mutex);
+    std::vector<Send> sends = load_sends();
+    sends.erase(std::remove_if(sends.begin(), sends.end(), [&](const Send& s) { return s.token == token; }), sends.end());
+    if (added != nullptr)
+        sends.push_back(*added);
+    save_sends(sends);
+}
+
+void remember_send(const Send& send) { change_sends(send.token, &send); }
+void forget_send(const std::string& token) { change_sends(token, nullptr); }
+
+std::vector<Send> unanswered_sends()
+{
+    std::lock_guard<std::mutex> lock(s_sends_mutex);
+    std::vector<Send> sends = load_sends();
+    sends.erase(std::remove_if(sends.begin(), sends.end(), [](const Send& s) { return s_sending.count(s.token) > 0; }), sends.end());
+    for (Send& s : sends)
+        s.old = true;
+    return sends;
+}
+
+bool in_queue(const Credential& c, const std::string& token)
+{
+    if (!FarmHost::is_queue_token(token))
+        return false;
+    Http http = Http::get(c.address + API + "/farm/sent/" + token.substr(std::string("farm-").size()));
+    http.timeout_connect(3).timeout_max(5);
+    const Reply reply  = run(std::move(http), c.address, c.token);
+    const json  body   = reply.ok() ? parse_json(reply.body) : json();
+    const auto  prints = body.is_object() ? body.find("prints") : body.end();
+    return body.is_object() && prints != body.end() && prints->is_array() &&
+           std::any_of(prints->begin(), prints->end(), [](const json& print) { return !text(print, "order_id").empty(); });
 }
 
 FarmHost::FarmHost(Credential credential, const json& print, DoneFn on_done)
@@ -378,13 +486,26 @@ bool FarmHost::upload(PrintHostUpload data, ProgressFn progress_fn, ErrorFn erro
         error_fn(ec ? _L("The sliced file can't be read. Slice the plate again.") : _L("The farm's send window gave an answer OrcaSlicer doesn't know. Nothing was sent."));
         return false;
     }
-    print["filename"] = data.upload_path.filename().string();
+    const std::string token = text(print, "printer_uuid"), name = data.upload_path.filename().string();
+    {
+        std::lock_guard<std::mutex> lock(s_sends_mutex);
+        s_sending.insert(token);
+    }
+    const ScopeGuard done([&token] {
+        std::lock_guard<std::mutex> lock(s_sends_mutex);
+        s_sending.erase(token);
+    });
+    print["filename"] = name;
     print["size"]     = size;
     const int team    = print.contains("team_id") && print["team_id"].is_number_integer() ? print["team_id"].get<int>() : 1;
 
     using Clock = std::chrono::steady_clock;
     static const std::string nothing;
     bool              cancelled = false, stalled = false;
+    bool              whole = false;    // all of the request that runs now went out
+    bool              may_have = false; // the farm may have the whole file, and nothing said what it did with it
+    bool              queued = false;
+    std::string       odd;              // an answer to registering that isn't one
     size_t            moved = 0;
     Clock::time_point last_move, first_failure;
     // Http calls this once more with cancel = true after it stopped a request.
@@ -395,6 +516,7 @@ bool FarmHost::upload(PrintHostUpload data, ProgressFn progress_fn, ErrorFn erro
             moved     = p.ulnow;
             last_move = Clock::now();
         }
+        whole = whole || (p.ultotal > 0 && p.ulnow >= p.ultotal);
         // OrcaSlicer calls 100% completed, and it isn't before the farm took the file.
         progress_fn(p.ultotal > 0 && p.ulnow >= p.ultotal ? Http::Progress(0, 0, 100, 99, nothing) : std::move(p), cancel);
         cancelled = cancelled || cancel;
@@ -412,15 +534,22 @@ bool FarmHost::upload(PrintHostUpload data, ProgressFn progress_fn, ErrorFn erro
         if (reply.ok() && !cancelled) {
             const json j = parse_json(reply.body);
             if (!j.is_object() || !j.contains("id") || !j["id"].is_number_integer()) {
-                error_fn(_L("The farm gave an answer OrcaSlicer doesn't know. Nothing was sent."));
-                m_on_done(false, reply.status);
-                return false;
+                odd = _u8L("The farm gave an answer OrcaSlicer doesn't know. Nothing was sent.");
+                break;
             }
+            remember_send({token, m_credential.address, m_credential.user, name});
             last_move = Clock::now();
+            moved     = 0;
+            whole     = false;
             Http http = Http::put(m_credential.address + API + "/connect/app/teams/" + std::to_string(team) + "/files/raw?upload_id=" + std::to_string(j["id"].get<int64_t>()));
             http.header("Content-Type", "text/x.gcode").set_put_body(data.source_path).timeout_connect(10);
             reply = run(std::move(http), m_credential.address, m_credential.token, progress);
+            queued = reply.ok();
+            // A file that was cut short here is no print. When the connection broke, nobody knows how much arrived.
+            const bool refused = reply.status >= 300 && reply.status < 500 && reply.status != 401 && reply.status != 408 && reply.status != 429;
+            may_have = !queued && (may_have || (!refused && (whole || (reply.status == 0 && moved > 0 && !cancelled && !closing()))));
         }
+        cancelled = cancelled || closing();
         const bool again = (reply.status == 0 && !reply.untrusted) || reply.status == 502 || reply.status == 503 || reply.status == 504;
         if (reply.ok() || cancelled || !again)
             break;
@@ -443,11 +572,20 @@ bool FarmHost::upload(PrintHostUpload data, ProgressFn progress_fn, ErrorFn erro
         }
     }
     BOOST_LOG_TRIVIAL(info) << "Hive farm: upload ended, HTTP " << reply.status << (cancelled ? ", cancelled" : "");
-    const bool sent = reply.ok() && !cancelled;
-    if (!sent && !cancelled)
-        error_fn(wxString::FromUTF8(reply.error()));
-    m_on_done(sent, cancelled ? 0 : reply.status);
-    return sent;
+    Result result = queued ? Result::Queued : may_have ? Result::Unknown : Result::NotSent;
+    // The farm knows this send by its token. It may need a moment to take in the file.
+    for (int i = 0; result == Result::Unknown && i < 3 && !closing(); ++i) {
+        if (i > 0)
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (in_queue(m_credential, token))
+            result = Result::Queued;
+    }
+    if (result == Result::NotSent)
+        forget_send(token);
+    if (result != Result::Queued && !cancelled)
+        error_fn(wxString::FromUTF8(result == Result::Unknown ? unknown_text(name) : odd.empty() ? reply.error() : odd));
+    m_on_done(result, cancelled, reply.status);
+    return result == Result::Queued && !cancelled;
 }
 
 }} // namespace Slic3r::Hive

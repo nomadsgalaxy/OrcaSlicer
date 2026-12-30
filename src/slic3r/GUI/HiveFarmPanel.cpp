@@ -3,10 +3,14 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <list>
+#include <mutex>
 #include <thread>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/uuid/uuid_generators.hpp>
+#include <boost/uuid/uuid_io.hpp>
 
 #include <wx/secretstore.h>
 #include <wx/sizer.h>
@@ -49,17 +53,75 @@ namespace Slic3r { namespace GUI {
 static const wxString SECRET_SERVICE = "OrcaSlicer Hive/Farm";
 static const char* const ADDRESS_KEY = "hive_farm_address";
 
+// ---- background work ----
+
+static std::mutex s_main_mutex; // between "is it closing?" and handing work to the main thread
+
+struct FarmThread
+{
+    std::thread                        thread;
+    std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
+};
+static std::list<FarmThread> s_workers; // main thread only
+
+static void start_worker(std::function<void()> work)
+{
+    s_workers.remove_if([](FarmThread& w) {
+        if (!*w.done)
+            return false;
+        w.thread.join();
+        return true;
+    });
+    FarmThread w;
+    w.thread = std::thread([work = std::move(work), done = w.done]() {
+        try {
+            work();
+        } catch (const std::exception& e) {
+            BOOST_LOG_TRIVIAL(error) << "Hive farm: background work failed: " << e.what();
+        }
+        *done = true;
+    });
+    s_workers.push_back(std::move(w));
+}
+
+bool hive_on_main_thread(std::function<void()> what)
+{
+    std::lock_guard<std::mutex> lock(s_main_mutex);
+    if (Hive::closing() || wxTheApp == nullptr)
+        return false;
+    wxGetApp().CallAfter(std::move(what));
+    return true;
+}
+
+void hive_shutdown()
+{
+    {
+        std::lock_guard<std::mutex> lock(s_main_mutex);
+        Hive::close_requests(true);
+    }
+    for (FarmThread& w : s_workers)
+        w.thread.join();
+    s_workers.clear();
+    if (wxGetApp().is_recreating_gui()) // only the language changes
+        Hive::close_requests(false);
+}
+
 // Runs `work` on a thread and `then` with its result on the main thread, unless the window is gone by then.
+// When `work` fails, `then` gets an empty result, which reads as "no answer".
 template<class Work, class Then> static void in_background(std::shared_ptr<bool> alive, Work work, Then then)
 {
-    std::thread([alive, work = std::move(work), then = std::move(then)]() {
-        auto result = work();
-        if (wxTheApp != nullptr)
-            wxGetApp().CallAfter([alive, then, result = std::move(result)]() {
-                if (*alive)
-                    then(result);
-            });
-    }).detach();
+    start_worker([alive, work = std::move(work), then = std::move(then)]() {
+        decltype(work()) result{};
+        try {
+            result = work();
+        } catch (const std::exception& e) {
+            BOOST_LOG_TRIVIAL(error) << "Hive farm: background work failed: " << e.what();
+        }
+        hive_on_main_thread([alive, then, result = std::move(result)]() {
+            if (*alive)
+                then(result);
+        });
+    });
 }
 
 // ---- cookies of the farm's pages ----
@@ -214,7 +276,11 @@ static void trust_farm_certificate(wxWebView*, std::function<std::string()>) {}
 static wxWebView* create_farm_view(wxWindow* parent, std::function<std::string()> address)
 {
     wxWebView* view = WebView::CreateWebView(parent, "");
-    view->AddUserScript("window._prusaSlicer = { postMessage: function(m) { window.wx.postMessage(typeof m === 'string' ? m : JSON.stringify(m)); } };",
+    // A frame inside the page can reach the "wx" handler on Linux, but only the page itself gets this word. The view keeps it as its name.
+    const std::string word = to_string(boost::uuids::random_generator()());
+    view->SetName(from_u8(word));
+    view->AddUserScript(from_u8("if (window.top === window) window._prusaSlicer = { postMessage: function(m) { window.wx.postMessage('" + word +
+                                "' + (typeof m === 'string' ? m : JSON.stringify(m))); } };"),
                         wxWEBVIEW_INJECT_AT_DOCUMENT_START);
     trust_farm_certificate(view, std::move(address));
     return view;
@@ -225,7 +291,10 @@ static json farm_message(wxWebView* view, const wxWebViewEvent& evt)
 {
     if (!HiveSession::get().signed_in() || !Hive::is_farm_url(into_u8(view->GetCurrentURL()), HiveSession::get().credential().address))
         return {};
-    json message = json::parse(into_u8(evt.GetString()), nullptr, false);
+    const std::string said = into_u8(evt.GetString()), word = into_u8(view->GetName());
+    if (!boost::starts_with(said, word))
+        return {};
+    json message = json::parse(said.substr(word.size()), nullptr, false);
     return message.is_object() && message.contains("action") && message["action"].is_string() ? message : json();
 }
 
@@ -275,6 +344,7 @@ bool HiveSession::sign_in(Hive::Credential credential)
     if (!stored)
         BOOST_LOG_TRIVIAL(warning) << "Hive farm: the system's secret store didn't take the sign-in";
     wxGetApp().mainframe->farm_sign_in_changed();
+    hive_check_unanswered_sends();
     return stored;
 }
 
@@ -282,17 +352,25 @@ void HiveSession::sign_out(bool tell_farm)
 {
     if (!signed_in())
         return;
-    if (tell_farm)
-        std::thread([credential = m_credential]() {
-            const Hive::Reply reply = Hive::revoke(credential);
-            BOOST_LOG_TRIVIAL(info) << "Hive farm: signed out, HTTP " << reply.status;
-        }).detach();
-    m_credential = {};
+    const Hive::Credential credential = std::exchange(m_credential, {});
     m_page_cookie.reset();
     printer_uuid.clear();
     wxSecretStore store = wxSecretStore::GetDefault();
-    if (store.IsOk())
-        store.Delete(SECRET_SERVICE);
+    wxString      user;
+    wxSecretValue secret;
+    // Delete() says false for nothing to delete too, so look.
+    const bool kept = store.IsOk() && !store.Delete(SECRET_SERVICE) && store.Load(SECRET_SERVICE, user, secret);
+    if (tell_farm)
+        in_background(std::make_shared<bool>(true), [credential]() { return Hive::revoke(credential); }, [kept](const Hive::Reply& reply) {
+            BOOST_LOG_TRIVIAL(info) << "Hive farm: signed out, HTTP " << reply.status << (kept ? ", and the secret store keeps the old sign-in" : "");
+            const bool     ended = reply.ok() || reply.status == 401 || reply.status == 404;
+            HiveFarmPanel* panel = HiveFarmPanel::if_built();
+            if (panel == nullptr || HiveSession::get().signed_in() || (ended && !kept))
+                return;
+            panel->refresh(ended ? _L("You're signed out. This computer couldn't delete the old sign-in, but it doesn't work anymore.") :
+                           kept  ? _L("Signing out didn't work: this computer couldn't delete the sign-in, and the farm didn't end it. Sign in and sign out again.") :
+                                   _L("You're signed out on this computer, but the farm didn't confirm it. Remove OrcaSlicer Hive from your account on the farm, so nobody can use that sign-in."));
+        });
     wxGetApp().mainframe->farm_sign_in_changed();
 }
 
@@ -311,19 +389,19 @@ void HiveSession::prepare_page(wxWebView* view, std::shared_ptr<bool> alive, boo
     std::optional<Hive::Cookie> kept;
     if (!fresh && m_page_cookie && wxGetUTCTimeMillis() - m_page_since < 10 * 60 * 1000)
         kept = m_page_cookie;
-    struct Got { Hive::Credential credential; std::optional<Hive::Cookie> kept; Hive::Reply reply; };
+    struct Got { std::optional<Hive::Cookie> kept; Hive::Reply reply; };
     in_background(alive, [credential = m_credential, kept]() {
             if (kept && Hive::page_session_works(credential.address, *kept))
-                return Got{credential, kept, {}};
-            return Got{credential, {}, Hive::page_session(credential)};
+                return Got{kept, {}};
+            return Got{{}, Hive::page_session(credential)};
         },
-        [this, view, alive, done = std::move(done)](const Got& got) {
-            if (got.credential.token != m_credential.token)
+        [this, view, alive, credential = m_credential, done = std::move(done)](const Got& got) {
+            if (credential.token != m_credential.token)
                 return;
             std::optional<Hive::Cookie> cookie = got.kept;
             if (!cookie) {
                 if (got.reply.status == 401)
-                    return expired(got.credential.token), done(got.reply.error());
+                    return expired(credential.token), done(got.reply.error());
                 if (got.reply.ok())
                     cookie = Hive::Cookie::parse_session(got.reply.body);
                 if (!cookie)
@@ -332,7 +410,7 @@ void HiveSession::prepare_page(wxWebView* view, std::shared_ptr<bool> alive, boo
                 m_page_since  = wxGetUTCTimeMillis();
             }
             // On Linux every web view has its own cookies, so each one gets it.
-            set_cookie(view, got.credential.address, *cookie, [alive, done](bool ok) {
+            set_cookie(view, credential.address, *cookie, [alive, done](bool ok) {
                 if (*alive)
                     done(ok ? std::string() : _u8L("OrcaSlicer couldn't open the farm's pages. Restart OrcaSlicer and try again."));
             });
@@ -487,68 +565,89 @@ void HiveFarmPanel::begin_sign_in()
     m_pairing_address = address;
     refresh(_L("Asking the farm for a code…"));
 
-    std::thread([this, address, stop = m_stop, alive = m_alive]() {
-        const auto tell = [&](std::function<void()> what) {
-            if (!*stop && wxTheApp != nullptr)
-                wxGetApp().CallAfter([stop, alive, what = std::move(what)]() {
-                    if (*alive && !*stop)
-                        what();
-                });
-        };
-        const auto fail = [&](const std::string& error) { tell([this, error]() { end_sign_in({}, error); }); };
+    start_worker([this, address, stop = m_stop, alive = m_alive]() {
+        try {
+            sign_in_worker(address, stop, alive);
+        } catch (const std::exception& e) {
+            BOOST_LOG_TRIVIAL(error) << "Hive farm: the sign-in failed: " << e.what();
+            hive_on_main_thread([this, stop, alive]() {
+                if (*alive && !*stop)
+                    end_sign_in({}, _u8L("Something went wrong while signing in. Try again."));
+            });
+        }
+    });
+}
 
-        const Hive::Reply                  start   = Hive::start_pairing(address);
-        const std::optional<Hive::Pairing> pairing = start.ok() ? Hive::Pairing::parse(start.body) : std::nullopt;
-        if (!pairing)
-            return fail(start.untrusted    ? start.error() :
-                        start.status == 0  ? (boost::format(_u8L("There's no answer from %1%. Check the address and that this computer is on the network.")) % address).str() :
-                        start.status >= 300 && start.status < 400 ?
-                                            (boost::format(_u8L("%1% sends OrcaSlicer on to another address. Type the address your browser shows for the farm.")) % address).str() :
-                        start.ok() || start.status == 404 || start.status == 405 ?
-                                            (boost::format(_u8L("%1% answers, but it isn't a farm OrcaSlicer can sign in to.")) % address).str() :
-                                            start.error());
-        tell([this, address, pairing]() {
-            m_pair_page = pairing->page(address);
-            show_code_page();
-            refresh(format_wxstr(_L("Sign in on the page below and approve OrcaSlicer Hive. If it asks for a code, it is %1%."), pairing->user_code));
+// Runs on a thread of its own, so it touches the panel only through tell().
+void HiveFarmPanel::sign_in_worker(const std::string& address, std::shared_ptr<std::atomic<bool>> stop, std::shared_ptr<bool> alive)
+{
+    const auto tell = [&](std::function<void()> what) {
+        hive_on_main_thread([stop, alive, what = std::move(what)]() {
+            if (*alive && !*stop)
+                what();
         });
+    };
+    const auto fail = [&](const std::string& error) { tell([this, error]() { end_sign_in({}, error); }); };
 
-        Hive::Credential credential;
-        credential.address  = address;
-        int        interval = pairing->interval;
-        const auto end      = std::chrono::steady_clock::now() + std::chrono::seconds(pairing->expires_in + interval);
-        for (;;) {
-            for (int i = 0; i < interval * 4 && !*stop; ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
-            if (*stop)
-                return;
-            const Hive::Reply      reply  = Hive::poll_pairing(address, pairing->device_code, *stop);
-            const Hive::PollResult result = Hive::parse_poll(reply.status, reply.body, credential);
-            if (result == Hive::PollResult::Approved)
-                break;
-            if (result == Hive::PollResult::SlowDown)
-                interval += 5;
-            else if (result == Hive::PollResult::Denied)
-                return fail(_u8L("The sign-in was declined on the farm's page."));
-            else if (result == Hive::PollResult::Refused) {
-                if (!credential.token.empty())
-                    Hive::revoke(credential);
-                return fail(reply.ok() ? _u8L("The farm didn't allow OrcaSlicer to send prints. Ask whoever runs the farm.") : reply.error());
-            }
-            if (result == Hive::PollResult::Expired || std::chrono::steady_clock::now() > end)
-                return fail(_u8L("The code ran out before it was approved. Sign in again for a new one."));
+    const Hive::Reply                  start   = Hive::start_pairing(address);
+    const std::optional<Hive::Pairing> pairing = start.ok() ? Hive::Pairing::parse(start.body) : std::nullopt;
+    if (!pairing)
+        return fail(start.untrusted    ? start.error() :
+                    start.status == 0  ? (boost::format(_u8L("There's no answer from %1%. Check the address and that this computer is on the network.")) % address).str() :
+                    start.status >= 300 && start.status < 400 ?
+                                        (boost::format(_u8L("%1% sends OrcaSlicer on to another address. Type the address your browser shows for the farm.")) % address).str() :
+                    start.ok() || start.status == 404 || start.status == 405 ?
+                                        (boost::format(_u8L("%1% answers, but it isn't a farm OrcaSlicer can sign in to.")) % address).str() :
+                                        start.error());
+    tell([this, address, pairing]() {
+        m_pair_page = pairing->page(address);
+        show_code_page();
+        refresh(format_wxstr(_L("Sign in on the page below and approve OrcaSlicer Hive. If it asks for a code, it is %1%."), pairing->user_code));
+    });
+
+    Hive::Credential credential;
+    credential.address  = address;
+    int        interval = pairing->interval;
+    const auto end      = std::chrono::steady_clock::now() + std::chrono::seconds(pairing->expires_in + interval);
+    for (;;) {
+        for (int i = 0; i < interval * 4 && !*stop && !Hive::closing(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (*stop || Hive::closing())
+            return;
+        // Cancel doesn't end this one: the answer may be the key, and then it has to be revoked.
+        const Hive::Reply      reply  = Hive::poll_pairing(address, pairing->device_code);
+        const Hive::PollResult result = Hive::parse_poll(reply.status, reply.body, credential);
+        if (result == Hive::PollResult::Approved)
+            break;
+        if (result == Hive::PollResult::SlowDown)
+            interval += 5;
+        else if (result == Hive::PollResult::Denied)
+            return fail(_u8L("The sign-in was declined on the farm's page."));
+        else if (result == Hive::PollResult::Refused) {
+            if (!credential.token.empty())
+                Hive::revoke(credential);
+            return fail(reply.ok() ? _u8L("The farm didn't allow OrcaSlicer to send prints. Ask whoever runs the farm.") : reply.error());
         }
-        const Hive::Reply account = Hive::account(credential);
-        const json        who     = json::parse(account.body, nullptr, false);
-        // A person who cancelled here has a credential on the farm that nobody would use.
-        if (*stop || !account.ok()) {
-            Hive::revoke(credential);
-            return fail(account.status == 404 ? _u8L("This farm doesn't take prints from slicers yet. It needs the PrusaSlicer connector module.") : account.error());
-        }
-        if (who.is_object() && who.contains("public_username") && who["public_username"].is_string())
-            credential.user = who["public_username"].get<std::string>();
-        tell([this, credential]() { end_sign_in(credential, {}); });
-    }).detach();
+        if (result == Hive::PollResult::Expired || std::chrono::steady_clock::now() > end)
+            return fail(_u8L("The code ran out before it was approved. Sign in again for a new one."));
+    }
+    const Hive::Reply account = Hive::account(credential);
+    const json        who     = json::parse(account.body, nullptr, false);
+    // A person who cancelled here has a credential on the farm that nobody would use.
+    if (*stop || !account.ok()) {
+        Hive::revoke(credential);
+        return fail(account.status == 404 ? _u8L("This farm doesn't take prints from slicers yet. It needs the PrusaSlicer connector module.") : account.error());
+    }
+    if (who.is_object() && who.contains("public_username") && who["public_username"].is_string())
+        credential.user = who["public_username"].get<std::string>();
+    const bool told = hive_on_main_thread([this, stop, alive, credential]() {
+        if (*alive && !*stop)
+            end_sign_in(credential, {});
+        else
+            start_worker([credential]() { Hive::revoke(credential); });
+    });
+    if (!told)
+        Hive::revoke(credential);
 }
 
 void HiveFarmPanel::end_sign_in(Hive::Credential credential, const std::string& error)
@@ -596,56 +695,59 @@ void HiveFarmPanel::sys_color_changed()
 
 // ---- the presets of a farm printer ----
 
+// Only the farm's own presets, because those can't send past the queue. Somebody's own preset may lead straight to a printer.
 static const Preset* preset_of(const Hive::Printer& printer)
 {
     const PresetCollection& presets = wxGetApp().preset_bundle->printers;
     const Preset*           best    = nullptr;
-    int                     rank    = -1;
     for (const Preset& p : presets) {
-        if (!p.is_visible || p.is_default || Hive::farm_model(p.config) != printer.model)
+        if (!p.is_visible || p.is_default || !Hive::queue_only(p.config) || Hive::farm_model(p.config) != printer.model)
             continue;
         const auto* nozzle = p.config.option<ConfigOptionFloats>("nozzle_diameter");
         if (printer.nozzle > 0 && (nozzle == nullptr || nozzle->values.empty() || std::abs(nozzle->values.front() - printer.nozzle) > 0.001))
             continue;
-        const int r = p.name == presets.get_selected_preset_name() ? 2 : boost::starts_with(p.name, "Hive farm") ? 1 : 0;
-        if (r > rank) {
-            rank = r;
+        if (best == nullptr || p.name == presets.get_selected_preset_name())
             best = &p;
-        }
     }
     return best;
 }
 
 // Puts what is on the heads of a printer into the filament slots, once. What the person picks after that stays.
-static void take_over_heads(const std::vector<Hive::Head>& heads)
+// Returns a line for each head that has to be set by hand.
+static wxString take_over_heads(std::vector<Hive::Head> heads)
 {
-    PresetBundle& bundle = *wxGetApp().preset_bundle;
-    if (std::none_of(heads.begin(), heads.end(), [](const Hive::Head& h) { return !h.type.empty(); }))
-        return;
+    PresetBundle&     bundle  = *wxGetApp().preset_bundle;
+    static const char UNKNOWN[] = "#CECECE"; // the color of a new slot
+    wxString          left;
+    heads.resize(std::max(heads.size(), bundle.printers.get_edited_preset().config.option<ConfigOptionFloats>("nozzle_diameter")->values.size()));
     if (bundle.filament_presets.size() < heads.size())
-        bundle.set_num_filaments(unsigned(heads.size()), "#CECECE");
+        bundle.set_num_filaments(unsigned(heads.size()), UNKNOWN);
     auto& colors = bundle.project_config.option<ConfigOptionStrings>("filament_colour")->values;
     auto& multi  = bundle.project_config.option<ConfigOptionStrings>("filament_multi_colour")->values;
     auto& kinds  = bundle.project_config.option<ConfigOptionStrings>("filament_colour_type")->values;
     for (size_t i = 0; i < heads.size() && i < bundle.filament_presets.size(); ++i) {
+        // A slot can't be empty, so it keeps its preset, without the color of the last printer.
+        const auto by_hand = [&](const wxString& why) {
+            left += "\n" + why + " " + format_wxstr(_L("Its slot still has %1%. Pick what you want to print with."), bundle.filament_presets[i]);
+            if (heads[i].color.empty())
+                heads[i].color = UNKNOWN;
+        };
         if (heads[i].type.empty())
-            continue; // nothing on it, so the slot keeps what it has
+            by_hand(format_wxstr(_L("Head %1% is empty, or the farm doesn't know what's on it."), i + 1));
         const Preset* now  = bundle.filaments.find_preset(bundle.filament_presets[i]);
         const Preset* best = nullptr;
         int           rank = 0;
-        if (now == nullptr || !now->is_compatible || !boost::iequals(now->config.opt_string("filament_type", 0u), heads[i].type)) {
+        if (!heads[i].type.empty() && (now == nullptr || !now->is_compatible || !boost::iequals(now->config.opt_string("filament_type", 0u), heads[i].type))) {
             for (const Preset& f : bundle.filaments)
                 if (f.is_compatible && !f.is_default)
                     if (const int r = Hive::filament_rank(f.name, f.config.opt_string("filament_type", 0u), heads[i].type, f.is_visible); r > rank) {
                         rank = r;
                         best = &f;
                     }
-            if (best == nullptr) {
-                wxGetApp().plater()->get_notification_manager()->push_notification(
-                    into_u8(format_wxstr(_L("Head %1% has %2%, and OrcaSlicer has no filament preset for it. Pick one yourself."), i + 1, heads[i].type)));
-                continue;
-            }
-            bundle.filament_presets[i] = best->name;
+            if (best == nullptr)
+                by_hand(format_wxstr(_L("Head %1% has %2%, and OrcaSlicer has no filament preset for it."), i + 1, heads[i].type));
+            else
+                bundle.filament_presets[i] = best->name;
         }
         if (heads[i].color.empty())
             continue;
@@ -666,13 +768,15 @@ static void take_over_heads(const std::vector<Hive::Head>& heads)
     plater->update_filament_colors_in_full_config();
     wxGetApp().obj_list()->update_filament_colors();
     sidebar.update_dynamic_filament_list();
+    return left;
 }
 
 void HiveFarmPanel::pick_printer(const std::string& uuid)
 {
-    in_background(m_alive, [credential = HiveSession::get().credential()]() { return std::make_pair(credential.token, Hive::printers(credential)); },
-        [uuid](const std::pair<std::string, Hive::Reply>& got) {
-            const auto& [token, reply] = got;
+    in_background(m_alive, [credential = HiveSession::get().credential()]() { return Hive::printers(credential); },
+        [this, uuid, pick = ++m_picks, token = HiveSession::get().credential().token](const Hive::Reply& reply) {
+            if (pick != m_picks)
+                return; // another printer was picked since
             if (reply.status == 401)
                 return HiveSession::get().expired(token);
             if (!reply.ok())
@@ -682,19 +786,56 @@ void HiveFarmPanel::pick_printer(const std::string& uuid)
                     continue;
                 const Preset* preset = preset_of(printer);
                 if (preset == nullptr)
-                    return show_error(nullptr, format_wxstr(_L("OrcaSlicer has no printer preset for %1% with a %2% mm nozzle. Add it in the printer list first, then pick the printer again."),
+                    return show_error(nullptr, format_wxstr(_L("This OrcaSlicer has no farm preset for %1% with a %2% mm nozzle, so nothing was changed. Ask the person who runs the farm to add it."),
                                                             printer.name, printer.nozzle));
                 if (preset->name != wxGetApp().preset_bundle->printers.get_selected_preset_name() && !wxGetApp().get_tab(Preset::TYPE_PRINTER)->select_preset(preset->name))
                     return; // the person kept their unsaved changes
                 HiveSession::get().printer_uuid = uuid;
-                if (printer.model == "U1")
-                    take_over_heads(printer.heads);
+                const wxString left = printer.model == "U1" ? take_over_heads(printer.heads) : wxString();
                 wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
-                wxGetApp().plater()->get_notification_manager()->push_notification(into_u8(format_wxstr(_L("OrcaSlicer is set up for %1%."), printer.name)));
+                NotificationManager& notes = *wxGetApp().plater()->get_notification_manager();
+                if (left.empty())
+                    notes.push_notification(into_u8(format_wxstr(_L("OrcaSlicer is set up for %1%."), printer.name)));
+                else
+                    notes.push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel,
+                                            into_u8(format_wxstr(_L("%1% is picked, but not every filament is set up."), printer.name) + left));
                 return;
             }
             show_error(nullptr, _L("The farm doesn't have this printer anymore. Reload the page."));
         });
+}
+
+// ---- what became of a send ----
+
+void hive_tell_sent(const Hive::Send& send, bool queued, bool cancelled)
+{
+    using Level = NotificationManager::NotificationLevel;
+    // Only a normal "it's in the queue" goes away by itself.
+    const bool        normal = queued && !cancelled && !send.old;
+    const std::string text   = !queued   ? Hive::unknown_text(send.name) :
+                               cancelled ? (boost::format(_u8L("%1% was already in the farm's queue when you cancelled. Cancel the order on the farm if you don't want it.")) % send.name).str() :
+                                           (boost::format(_u8L("%1% is in the farm's queue.")) % send.name).str();
+    const std::string page   = queued ? Hive::sent_page(send.address, send.token) : send.address + Hive::PAGE_ORDERS;
+    wxGetApp().plater()->get_notification_manager()->push_notification(NotificationType::CustomNotification,
+        normal ? Level::RegularNotificationLevel : Level::WarningNotificationLevel, text, queued ? _u8L("Open it") : _u8L("Open Orders"), [page](wxEvtHandler*) {
+            wxGetApp().mainframe->select_tab(TAB_ID_FARM);
+            if (HiveFarmPanel* panel = HiveFarmPanel::ensure())
+                panel->open(page);
+            return true;
+        });
+    Hive::forget_send(send.token);
+}
+
+void hive_check_unanswered_sends()
+{
+    const std::vector<Hive::Send> sends = Hive::unanswered_sends();
+    if (sends.empty())
+        return; // and the secret store isn't asked for the sign-in
+    const Hive::Credential& farm = HiveSession::get().credential();
+    for (const Hive::Send& send : sends)
+        if (farm.valid() && send.address == farm.address && send.user == farm.user)
+            in_background(std::make_shared<bool>(true), [farm, token = send.token]() { return Hive::in_queue(farm, token); },
+                          [send](bool queued) { hive_tell_sent(send, queued); });
 }
 
 // ---- the send window ----

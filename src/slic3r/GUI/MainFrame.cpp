@@ -1344,6 +1344,7 @@ void MainFrame::update_edge_panels()
 void MainFrame::shutdown()
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "MainFrame::shutdown enter";
+    hive_shutdown();
     m_idle.stop();
     if (ProjectPanel* project = ProjectPanel::if_built())
         project->shutdown();
@@ -2242,10 +2243,12 @@ std::vector<MainFrame::PrintSelectType> MainFrame::available_print_actions() con
     const auto preset_bundle      = wxGetApp().preset_bundle;
     const bool use_printer_agents = wxGetApp().app_config->get_bool("use_printer_agents");
 
-    if (preset_bundle && !preset_bundle->is_bbl_vendor() && !use_printer_agents) {
+    const bool farm_only = preset_bundle && Hive::queue_only(preset_bundle->printers.get_edited_preset().config);
+    if (preset_bundle && (farm_only || (!preset_bundle->is_bbl_vendor() && !use_printer_agents))) {
         // ThirdParty actions
         actions.push_back(eSendToFarm);
-        actions.push_back(eSendGcode);
+        if (!farm_only)
+            actions.push_back(eSendGcode);
         // Orca: when the printer accepts a .gcode.3mf (the "Support 3MF as gcode" option),
         // also offer exporting the sliced .gcode.3mf bundle
         const auto* use_3mf_opt = preset_bundle->printers.get_edited_preset().config.option<ConfigOptionBool>("use_3mf");
@@ -4487,7 +4490,7 @@ void MainFrame::set_print_button_to_default(PrintSelectType select_type)
     PrintSelectType remembered;
     if (get_remembered_print_select(remembered))
         select_type = remembered;
-    else if (select_type == eExportGcode && HiveSession::get().used())
+    else if (Hive::queue_only(wxGetApp().preset_bundle->printers.get_edited_preset().config) || (select_type == eExportGcode && HiveSession::get().used()))
         select_type = eSendToFarm; // no printer of its own is set up. Signed out, it leads to the sign-in.
 
     if (select_type == eUploadGcode)

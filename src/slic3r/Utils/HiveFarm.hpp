@@ -6,7 +6,6 @@
 // client (UserAccountCommunicationPairing.cpp and PrintHostPrusaConnectLocal.cpp, Prusa Research,
 // AGPLv3), so the farm's PrusaSlicer connector serves both slicers.
 
-#include <atomic>
 #include <ctime>
 #include <functional>
 #include <optional>
@@ -25,8 +24,9 @@ namespace Hive {
 // The connector's pages and its API.
 extern const char* const PAGE_SELECT_PRINTER;
 extern const char* const PAGE_QUEUE;
+extern const char* const PAGE_ORDERS;
 
-// "farm.local/" -> "http://farm.local", and a public name gets https when none was typed.
+// "farm.local/" -> "http://farm.local". Only names and addresses of a local network may go without https.
 // Empty when it can't be the address of a server.
 std::string normalize_address(const std::string& typed);
 // True when the page at `url` comes from the farm at `address`.
@@ -81,6 +81,10 @@ struct Printer
 };
 std::vector<Printer> parse_printers(const std::string& body);
 
+// The farm's own presets carry a marker in their printer notes, so a copy under another name keeps it.
+// Such a preset only ever sends to the farm's queue: PrintHost::get_print_host() has no host for it.
+bool queue_only(const DynamicPrintConfig& printer);
+
 // The model the farm knows a printer preset by, read from where the farm reads it in the G-code.
 std::string farm_model(const DynamicPrintConfig& printer);
 
@@ -99,6 +103,7 @@ struct Cookie
 // What to tell the person. The farm's own sentence wins.
 std::string error_text(unsigned status, const std::string& body);
 std::string untrusted_text();
+std::string unknown_text(const std::string& name);
 
 struct Reply
 {
@@ -109,9 +114,13 @@ struct Reply
     std::string error() const { return untrusted ? untrusted_text() : error_text(status, body); }
 };
 
-// Blocking calls, for a worker thread. `stop` ends one early.
+// While the program closes: requests stop within about a second, and no new ones start. Only revoke() still runs.
+void close_requests(bool close);
+bool closing();
+
+// Blocking calls, for a worker thread.
 Reply start_pairing(const std::string& address);
-Reply poll_pairing(const std::string& address, const std::string& device_code, const std::atomic<bool>& stop);
+Reply poll_pairing(const std::string& address, const std::string& device_code);
 Reply account(const Credential& credential);
 Reply printers(const Credential& credential);
 Reply page_session(const Credential& credential);
@@ -119,12 +128,29 @@ Reply page_session(const Credential& credential);
 bool  page_session_works(const std::string& address, const Cookie& session);
 Reply revoke(const Credential& credential);
 
+// A file that went out to the farm and has no answer yet. It is kept on disk, so a crash or a restart
+// can't hide that the print may be in the queue.
+struct Send
+{
+    std::string token, address, user, name;
+    bool        old = false; // from an earlier run
+};
+void              remember_send(const Send& send);
+void              forget_send(const std::string& token);
+// The ones an earlier run left. The sends running now aren't in it.
+std::vector<Send> unanswered_sends();
+// The farm has an order for this token. False also when it can't say.
+bool              in_queue(const Credential& credential, const std::string& token);
+
 // Puts one file in the farm's queue. The farm decides when and where it prints.
 class FarmHost : public PrintHost
 {
 public:
+    // Unknown: the whole file went out, and no answer says what became of it.
+    enum class Result { Queued, NotSent, Unknown };
     // `print` is what the farm's send window answered. on_done gets the status of the last request.
-    using DoneFn = std::function<void(bool sent, unsigned status)>;
+    // After Queued and Unknown it has to call forget_send() once the person knows.
+    using DoneFn = std::function<void(Result result, bool cancelled, unsigned status)>;
     FarmHost(Credential credential, const nlohmann::json& print, DoneFn on_done);
 
     const char* get_name() const override { return "Hive farm"; }

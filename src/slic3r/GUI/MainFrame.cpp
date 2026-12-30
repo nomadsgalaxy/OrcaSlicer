@@ -1,4 +1,5 @@
 #include "MainFrame.hpp"
+#include "HiveFarmPanel.hpp"
 
 #include <wx/event.h>
 #include "slic3r/GUI/Event.hpp"
@@ -1646,6 +1647,10 @@ void MainFrame::init_tabpanel() {
     m_lazy_pages.push_back(m_calibration_page);
     m_tabpanel->AddPage(TAB_ID_CALIBRATION, m_calibration_page, _L("Calibration"), "tab_calibration_active");
 
+    m_farm_page = new LazyPage<HiveFarmPanel>(m_tabpanel, TAB_ID_FARM, -1);
+    m_lazy_pages.push_back(m_farm_page);
+    m_tabpanel->AddPage(TAB_ID_FARM, m_farm_page, _L("Farm"), "tab_multi_active");
+
     // Plugin pages are appended after the built-in tabs; their ids are namespaced
     // (plugin.<plugin_key>.<name>) so they can't collide with the built-in TAB_ID_* constants.
     m_plugin_pages.initialize(m_tabpanel);
@@ -2205,6 +2210,7 @@ const char* print_select_type_key(MainFrame::PrintSelectType type)
     case MainFrame::eSendToPrinter:       return "send_to_printer";
     case MainFrame::eSendToPrinterAll:    return "send_to_printer_all";
     case MainFrame::ePrintMultiMachine:   return "print_multi_machine";
+    case MainFrame::eSendToFarm:          return "send_to_farm";
     case MainFrame::eUploadGcode:         break; // Orca: no dropdown entry, never selectable
     }
     return "";
@@ -2223,6 +2229,7 @@ wxString print_select_type_label(MainFrame::PrintSelectType type)
     case MainFrame::eSendToPrinter:       return _L("Send");
     case MainFrame::eSendToPrinterAll:    return _L("Send all");
     case MainFrame::ePrintMultiMachine:   return _L("Send to Multi-device");
+    case MainFrame::eSendToFarm:          return _L("Send to the farm");
     case MainFrame::eUploadGcode:         break; // Orca: no dropdown entry, never selectable
     }
     return _L("Print plate");
@@ -2237,6 +2244,7 @@ std::vector<MainFrame::PrintSelectType> MainFrame::available_print_actions() con
 
     if (preset_bundle && !preset_bundle->is_bbl_vendor() && !use_printer_agents) {
         // ThirdParty actions
+        actions.push_back(eSendToFarm);
         actions.push_back(eSendGcode);
         // Orca: when the printer accepts a .gcode.3mf (the "Support 3MF as gcode" option),
         // also offer exporting the sliced .gcode.3mf bundle
@@ -2445,6 +2453,8 @@ wxBoxSizer* MainFrame::create_side_tools()
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_EXPORT_GCODE));
             else if (m_print_select == eSendGcode)
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SEND_GCODE));
+            else if (m_print_select == eSendToFarm)
+                m_plater->send_to_farm();
             else if (m_print_select == eUploadGcode)
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_UPLOAD_GCODE));
             else if (m_print_select == eExportSlicedFile)
@@ -2598,7 +2608,7 @@ bool MainFrame::get_enable_print_status()
         }
         enable = enable && !is_all_plates;
     }
-    else if (m_print_select == eExportGcode)
+    else if (m_print_select == eExportGcode || m_print_select == eSendToFarm)
     {
         if (!current_plate->is_slice_result_valid())
         {
@@ -2863,6 +2873,8 @@ void MainFrame::on_sys_color_changed()
     wxGetApp().plater()->sys_color_changed();
     MonitorPanel::when_built([](MonitorPanel& monitor) { monitor.on_sys_color_changed(); });
     CalibrationPanel::when_built([](CalibrationPanel& calibration) { calibration.on_sys_color_changed(); });
+    if (HiveFarmPanel* farm = HiveFarmPanel::if_built())
+        farm->sys_color_changed();
 #ifdef SLIC3R_CAD
     DesignPanel::when_built([](DesignPanel& design) { design.on_sys_color_changed(); });
 #endif
@@ -4462,6 +4474,12 @@ void MainFrame::on_config_changed(DynamicPrintConfig* config) const
         m_plater->on_config_change(*config); // propagate config change events to the plater
 }
 
+void MainFrame::farm_sign_in_changed()
+{
+    if (m_print_select == eExportGcode || m_print_select == eSendToFarm)
+        set_print_button_to_default(eExportGcode);
+}
+
 void MainFrame::set_print_button_to_default(PrintSelectType select_type)
 {
     // Orca: keep the user's remembered print/export action instead of resetting it to the computed
@@ -4469,6 +4487,8 @@ void MainFrame::set_print_button_to_default(PrintSelectType select_type)
     PrintSelectType remembered;
     if (get_remembered_print_select(remembered))
         select_type = remembered;
+    else if (select_type == eExportGcode && HiveSession::get().signed_in())
+        select_type = eSendToFarm; // no printer of its own is set up
 
     if (select_type == eUploadGcode)
         return; // unsupported: no dropdown entry exists for this action

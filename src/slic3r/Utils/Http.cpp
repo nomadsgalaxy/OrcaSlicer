@@ -143,6 +143,7 @@ struct Http::priv
     std::string headers;
 	size_t limit;
 	std::atomic_bool cancel;
+	bool follow_redirects { true };
     std::unique_ptr<form_file> putFile;
 
 	std::thread io_thread;
@@ -447,7 +448,7 @@ std::string Http::priv::body_size_error()
 
 void Http::priv::http_perform()
 {
-	::curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+	::curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow_redirects ? 1L : 0L);
 	::curl_easy_setopt(curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_ALL);
 	::curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writecb);
 	::curl_easy_setopt(curl, CURLOPT_WRITEDATA, static_cast<void*>(this));
@@ -533,7 +534,7 @@ void Http::priv::http_perform()
 			}
 		}
 		//BBS check error http status code
-		else if (http_status >= 400) {
+		else if (http_status >= 400 || (http_status >= 300 && !follow_redirects)) {
 			if (errorfn) { errorfn(std::move(buffer), std::string(), http_status); }
 		}
 	}
@@ -659,6 +660,12 @@ Http& Http::tls_verify(bool enable)
 		::curl_easy_setopt(p->curl, CURLOPT_SSL_VERIFYHOST, enable ? 2L : 0L);
 		::curl_easy_setopt(p->curl, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
 	}
+	return *this;
+}
+
+Http& Http::follow_redirects(bool enable)
+{
+	if (p) p->follow_redirects = enable;
 	return *this;
 }
 

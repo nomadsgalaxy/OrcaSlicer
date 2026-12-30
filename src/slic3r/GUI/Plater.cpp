@@ -291,6 +291,7 @@
 
 #include "PhysicalPrinterDialog.hpp"
 #include "PrintHostDialogs.hpp"
+#include "HiveFarmPanel.hpp"
 #include "PlateSettingsDialog.hpp"
 #include "DailyTips.hpp"
 #include "CreatePresetsDialog.hpp"
@@ -14495,8 +14496,8 @@ void Plater::priv::set_project_name(const wxString& project_name)
     if (!m_project_name.IsEmpty())
         wxGetApp().mainframe->update_title_colour_after_set_title();
 #else
-    wxGetApp().mainframe->SetTitle(m_project_name + " - OrcaSlicer");
-    wxGetApp().mainframe->topbar()->SetTitle(m_project_name);
+    wxGetApp().mainframe->SetTitle(m_project_name + " - " HIVE_APP_NAME);
+    wxGetApp().mainframe->topbar()->SetTitle(m_project_name + " - " HIVE_APP_NAME);
 #endif
 }
 
@@ -14515,8 +14516,8 @@ void Plater::priv::update_title_dirty_status()
     wxGetApp().mainframe->SetTitle(title);
     wxGetApp().mainframe->update_title_colour_after_set_title();
 #else
-    wxGetApp().mainframe->SetTitle(title + " - OrcaSlicer");
-    wxGetApp().mainframe->topbar()->SetTitle(title);
+    wxGetApp().mainframe->SetTitle(title + " - " HIVE_APP_NAME);
+    wxGetApp().mainframe->topbar()->SetTitle(title + " - " HIVE_APP_NAME);
 #endif    
 }
 
@@ -21074,6 +21075,66 @@ void Plater::reslice_SLA_until_step(SLAPrintObjectStep step, const ModelObject &
     this->p->background_process.set_task(task);
     // and let the background processing start.
     this->p->restart_background_process(state | priv::UPDATE_BACKGROUND_PROCESS_FORCE_RESTART);
+}
+void Plater::send_to_farm()
+{
+    if (p->model.objects.empty())
+        return;
+    if (!HiveSession::get().signed_in()) {
+        p->main_frame->select_tab(TAB_ID_FARM);
+        return;
+    }
+    fs::path file;
+    try {
+        // The same steps as in send_gcode_legacy()
+        if (p->update_restart_background_process(false, false) & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
+            return;
+        file = p->background_process.output_filepath_for_project(into_path(p->get_project_filename(".3mf")));
+    } catch (const std::exception& ex) {
+        show_error(this, ex.what(), dynamic_cast<const Slic3r::PlaceholderParserError*>(&ex) != nullptr);
+        return;
+    }
+    file = fs::path(Slic3r::fold_utf8_to_ascii(file.string()));
+
+    const DynamicPrintConfig config   = wxGetApp().preset_bundle->full_config();
+    const DynamicPrintConfig& printer = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    const auto& nozzles = config.option<ConfigOptionFloats>("nozzle_diameter")->values;
+    const auto* types   = config.option<ConfigOptionStrings>("filament_type");
+    const auto* hrc     = config.option<ConfigOptionInts>("required_nozzle_HRC");
+    nlohmann::json diameters = nlohmann::json::array(), materials = diameters, abrasive = diameters, high_flow = diameters;
+    // The page only sorts its list by these. The farm reads the file itself before it takes it.
+    for (int filament : get_partplate_list().get_curr_plate()->get_used_filaments()) {
+        const size_t i = size_t(std::max(filament, 1) - 1);
+        diameters.push_back(nozzles[std::min(i, nozzles.size() - 1)]);
+        materials.push_back(types != nullptr && !types->values.empty() ? types->get_at(i) : std::string());
+        abrasive.push_back(hrc != nullptr && !hrc->values.empty() && hrc->get_at(i) >= 40);
+        high_flow.push_back(printer.opt_string("printer_notes").find("HF_NOZZLE") != std::string::npos);
+    }
+    const auto answer = hive_send_window(this, {{"printerUuid", HiveSession::get().printer_uuid}, {"filename", file.filename().string()},
+        {"printerModel", Hive::farm_model(printer)}, {"nozzle_diameter", diameters}, {"material", materials},
+        {"filament_abrasive", abrasive}, {"high_flow", high_flow}, {"multiple_beds", false}});
+    if (!answer)
+        return;
+
+    const Hive::Credential farm  = HiveSession::get().credential();
+    const std::string      token = answer->value("printer_uuid", "");
+    PrintHostJob job;
+    job.upload_data.upload_path = file.filename();
+    job.printhost = std::make_unique<Hive::FarmHost>(farm, *answer, [farm, token, name = file.filename().string()](bool sent, unsigned status) {
+        wxGetApp().CallAfter([farm, token, name, sent, status]() {
+            if (status == 401)
+                HiveSession::get().expired(farm.token);
+            if (sent)
+                wxGetApp().plater()->get_notification_manager()->push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::RegularNotificationLevel,
+                    (boost::format(_u8L("%1% is in the farm's queue.")) % name).str(), _u8L("Open it"), [farm, token](wxEvtHandler*) {
+                        wxGetApp().mainframe->select_tab(TAB_ID_FARM);
+                        if (HiveFarmPanel* panel = HiveFarmPanel::ensure())
+                            panel->open(Hive::sent_page(farm.address, token));
+                        return true;
+                    });
+        });
+    });
+    p->export_gcode(fs::path(), false, std::move(job));
 }
 void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
 {

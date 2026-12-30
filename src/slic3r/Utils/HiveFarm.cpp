@@ -267,6 +267,12 @@ std::optional<Cookie> Cookie::parse_session(const std::string& body)
     return out;
 }
 
+std::string untrusted_text()
+{
+    return _u8L("This computer doesn't trust the certificate at the farm's address, so OrcaSlicer didn't connect. The network isn't the problem. "
+                "Check the address, or ask the person who runs the farm.");
+}
+
 std::string error_text(unsigned status, const std::string& body)
 {
     if (status == 0)
@@ -297,7 +303,10 @@ static Reply run(Http http, const std::string& address, const std::string& token
         .tls_verify(!may_be_self_signed(address)) // off unless asked for, see Http::priv
         .follow_redirects(false)                  // the rule above is for this address only
         .on_complete([&](std::string body, unsigned status) { reply = {status, std::move(body)}; })
-        .on_error([&](std::string body, std::string, unsigned status) { reply = {status, std::move(body)}; });
+        .on_error([&](std::string body, std::string error, unsigned status) {
+            // Http only passes curl's code on inside the text. 60 is CURLE_PEER_FAILED_VERIFICATION.
+            reply = {status, std::move(body), status == 0 && boost::contains(error, "[Error 60]")};
+        });
     if (progress)
         http.on_progress(progress);
     http.perform_sync();
@@ -412,7 +421,7 @@ bool FarmHost::upload(PrintHostUpload data, ProgressFn progress_fn, ErrorFn erro
             http.header("Content-Type", "text/x.gcode").set_put_body(data.source_path).timeout_connect(10);
             reply = run(std::move(http), m_credential.address, m_credential.token, progress);
         }
-        const bool again = reply.status == 0 || reply.status == 502 || reply.status == 503 || reply.status == 504;
+        const bool again = (reply.status == 0 && !reply.untrusted) || reply.status == 502 || reply.status == 503 || reply.status == 504;
         if (reply.ok() || cancelled || !again)
             break;
         if (first_failure == Clock::time_point())

@@ -356,12 +356,12 @@ HiveFarmPanel::HiveFarmPanel(wxWindow* parent) : wxPanel(parent), m_timer(this)
     m_who      = new Label(this);
     m_sign_in  = button(_L("Sign in"), ButtonStyle::Confirm, [this] { m_stop ? end_sign_in({}, {}) : begin_sign_in(); });
     m_browser  = button(_L("Open in browser"), ButtonStyle::Regular, [this] { wxLaunchDefaultBrowser(from_u8(m_pair_page)); });
-    m_printers = button(_L("Printers"), ButtonStyle::Regular, [this] { say({}); open("/"); });
+    m_printers = button(_L("Printers"), ButtonStyle::Regular, [this] { say({}); open("/printers"); });
     m_queue    = button(_L("Queue"), ButtonStyle::Regular, [this] { say({}); open(Hive::PAGE_QUEUE); });
     m_reload   = button(_L("Reload"), ButtonStyle::Regular, [this] {
         const std::string url = into_u8(m_view->GetCurrentURL());
         say({});
-        open(Hive::is_farm_url(url, HiveSession::get().credential().address) ? url : "/");
+        open(Hive::is_farm_url(url, HiveSession::get().credential().address) ? url : "/printers");
     });
     m_sign_out = button(_L("Sign out"), ButtonStyle::Regular, [this] {
         delete_cookies(m_view, HiveSession::get().credential().address);
@@ -412,8 +412,12 @@ HiveFarmPanel::~HiveFarmPanel()
 void HiveFarmPanel::on_page_error(wxWebViewEvent& evt)
 {
     // A page left before it was finished isn't a problem to report.
-    if (evt.GetInt() == wxWEBVIEW_NAV_ERR_CONNECTION && (m_stop || HiveSession::get().signed_in()))
+    if (!m_stop && !HiveSession::get().signed_in())
+        return;
+    if (evt.GetInt() == wxWEBVIEW_NAV_ERR_CONNECTION)
         say(from_u8(Hive::error_text(0, {})));
+    else if (evt.GetInt() == wxWEBVIEW_NAV_ERR_CERTIFICATE)
+        say(from_u8(Hive::untrusted_text()));
 }
 
 void HiveFarmPanel::show_code_page()
@@ -447,7 +451,7 @@ void HiveFarmPanel::refresh(const wxString& message)
     if (m_pair_view != nullptr)
         m_pair_view->Show(!m_pair_page.empty());
     if (in)
-        open("/");
+        open("/printers");
     Layout();
 }
 
@@ -496,9 +500,8 @@ void HiveFarmPanel::begin_sign_in()
         const Hive::Reply                  start   = Hive::start_pairing(address);
         const std::optional<Hive::Pairing> pairing = start.ok() ? Hive::Pairing::parse(start.body) : std::nullopt;
         if (!pairing)
-            return fail(start.status == 0 ? (boost::format(boost::starts_with(address, "https:") && !Hive::may_be_self_signed(address) ?
-                                            _u8L("%1% doesn't answer, or this computer doesn't trust its certificate. Check the address and that this computer is on the network.") :
-                                            _u8L("There's no answer from %1%. Check the address and that this computer is on the network.")) % address).str() :
+            return fail(start.untrusted    ? start.error() :
+                        start.status == 0  ? (boost::format(_u8L("There's no answer from %1%. Check the address and that this computer is on the network.")) % address).str() :
                         start.status >= 300 && start.status < 400 ?
                                             (boost::format(_u8L("%1% sends OrcaSlicer on to another address. Type the address your browser shows for the farm.")) % address).str() :
                         start.ok() || start.status == 404 || start.status == 405 ?
@@ -717,6 +720,8 @@ public:
         m_view->Bind(wxEVT_WEBVIEW_ERROR, [this](wxWebViewEvent& e) {
             if (e.GetInt() == wxWEBVIEW_NAV_ERR_CONNECTION)
                 say(Hive::error_text(0, {}));
+            else if (e.GetInt() == wxWEBVIEW_NAV_ERR_CERTIFICATE)
+                say(Hive::untrusted_text());
         });
         HiveSession::get().prepare_page(m_view, m_alive, false, [this](std::string error) {
             if (!error.empty())

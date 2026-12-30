@@ -98,13 +98,15 @@ struct Cookie
 
 // What to tell the person. The farm's own sentence wins.
 std::string error_text(unsigned status, const std::string& body);
+std::string untrusted_text();
 
 struct Reply
 {
     unsigned    status = 0; // 0 = no answer
     std::string body;
+    bool        untrusted = false; // the certificate was refused, so there was no request
     bool        ok() const { return status >= 200 && status < 300; }
-    std::string error() const { return error_text(status, body); }
+    std::string error() const { return untrusted ? untrusted_text() : error_text(status, body); }
 };
 
 // Blocking calls, for a worker thread. `stop` ends one early.
